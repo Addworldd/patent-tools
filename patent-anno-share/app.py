@@ -177,11 +177,13 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
     output_dir = out_dir or os.path.join(APP_DIR, "output")
     os.makedirs(output_dir, exist_ok=True)
 
+    orig_stdout = sys.stdout
     def log(msg):
         if log_cb:
             log_cb(msg)
         else:
-            print(msg)
+            orig_stdout.write(str(msg) + "\n")
+            orig_stdout.flush()
 
     log(f"[*] 开始处理: {url[:70]}...")
 

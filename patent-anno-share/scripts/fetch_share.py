@@ -284,15 +284,81 @@ JS_EXTRACT_BIBLIO = r'''() => {
         if (tEl) title = tEl.innerText.trim();
     }
 
-    // 公开日、申请日
+    // 公开日、申请日（升级为上下文感知与版本对齐的高精度提取算法）
     let pbd = '', apd = '';
-    const bodyText = document.body ? document.body.innerText : '';
-    const dateRe = /(\d{4}-\d{2}-\d{2})\s*\n\s*(首次公开日|公开（公告）日|公开\(公告\)日|公开公告日|申请日|优先权日)/g;
-    let dm;
-    while ((dm = dateRe.exec(bodyText)) !== null) {
-        const d = dm[1], lab = dm[2];
-        if (lab.includes('公开') && !pbd) pbd = d;
-        if (lab.includes('申请') && !apd) apd = d;
+    const isGrant = /[BCEU]\d*$/i.test(pn);
+
+    // 1. 优先扫描时间轴（.abst__timeline__item）
+    const timelineItems = Array.from(document.querySelectorAll('.abst__timeline__item'));
+    for (const item of timelineItems) {
+        const itemText = (item.innerText || '').replace(/\s+/g, ' ');
+        const dateEl = item.querySelector('.abst__timeline__item-date');
+        const typeEl = item.querySelector('.abst__timeline__item-date-type');
+        
+        let dateVal = dateEl ? dateEl.innerText.trim() : '';
+        if (!dateVal) {
+            const m = itemText.match(/(\d{4}-\d{2}-\d{2})/);
+            if (m) dateVal = m[1];
+        }
+        const typeVal = typeEl ? typeEl.innerText.trim() : itemText;
+
+        // 判定公开日：需包含公开/公告/授权，且明确归属于当前专利（包含当前专利字样或精确包含 pn）
+        if (!pbd && (typeVal.includes('公开') || typeVal.includes('公告') || typeVal.includes('授权'))) {
+            const isCurrentPn = pn && itemText.includes(pn);
+            const isCurrentBadge = itemText.includes('当前专利') && (itemText.includes('公开(公告)号') || itemText.includes('公开公告号'));
+            if (isCurrentPn || isCurrentBadge) {
+                pbd = dateVal;
+            }
+        }
+
+        // 判定申请日：需包含申请日，且明确归属于当前专利申请号（包含当前专利字样与申请号）
+        if (!apd && typeVal.includes('申请日') && !typeVal.includes('优先权')) {
+            const isCurrentApp = itemText.includes('当前专利') && itemText.includes('申请号');
+            if (isCurrentApp) {
+                apd = dateVal;
+            }
+        }
+    }
+
+    // 2. 二级兜底：著录项详情卡片精准键值对定位
+    if (!pbd || !apd) {
+        const biblioContainers = document.querySelectorAll('.abst__details, .extd__details, .patent-biblio, .patent-detail-header');
+        for (const c of biblioContainers) {
+            const txt = c.innerText || '';
+            if (!pbd) {
+                if (isGrant) {
+                    const mGrant = txt.match(/(?:授权日|公开\(公告\)日|公开（公告）日)[\s:：]*(\d{4}-\d{2}-\d{2})/);
+                    if (mGrant) pbd = mGrant[1];
+                } else {
+                    const mPub = txt.match(/(?:首次公开日|公开\(公告\)日|公开（公告）日)[\s:：]*(\d{4}-\d{2}-\d{2})/);
+                    if (mPub) pbd = mPub[1];
+                }
+            }
+            if (!apd) {
+                const mApp = txt.match(/(?:申请日)[\s:：]*(\d{4}-\d{2}-\d{2})/);
+                if (mApp) apd = mApp[1];
+            }
+        }
+    }
+
+    // 3. 三级兜底：全页带标签匹配（严格按文献类型倾向）
+    if (!pbd || !apd) {
+        const bodyText = document.body ? document.body.innerText : '';
+        if (!pbd) {
+            const dateRe = /(\d{4}-\d{2}-\d{2})\s*\n\s*(首次公开日|公开（公告）日|公开\(公告\)日|公开公告日|授权日)/g;
+            let dm;
+            let candidatePub = '', candidateGrant = '';
+            while ((dm = dateRe.exec(bodyText)) !== null) {
+                const d = dm[1], lab = dm[2];
+                if (lab.includes('授权') && !candidateGrant) candidateGrant = d;
+                if (lab.includes('公开') && !candidatePub) candidatePub = d;
+            }
+            pbd = isGrant ? (candidateGrant || candidatePub) : candidatePub;
+        }
+        if (!apd) {
+            const m = bodyText.match(/(\d{4}-\d{2}-\d{2})\s*\n\s*申请日/);
+            if (m) apd = m[1];
+        }
     }
 
     return {
@@ -403,7 +469,7 @@ JS_EXTRACT_DESC_ORIGINAL = r"""() => {
         return str.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
     }
 
-    const HEADING_RE = /^(?:【\s*(?:技术领域|所属技术领域|背景技术|技术背景|现有技术|发明内容|实用新型内容|外观设计内容|发明公开|技术方案|有益效果|附图说明|附图简要说明|具体实施方式|具体实施例|实施方式|实施例|符号の説明|符号の簡単な説明|부호의\s*설명|도면의\s*간단한\s*설명|발명의\s*내용|배경기술|기술분야|발명을\s*실시하기\s*위한\s*구체적인\s*내용)\s*】|(?:技术领域|背景技术|技术背景|发明内容|实用新型内容|外观设计内容|附图说明|附图简要说明|具体实施方式|实施方式|实施例)\s*[:：]?|(?:TECHNICAL\s+FIELD|BACKGROUND(?:\s+OF\s+THE\s+INVENTION|\s+ART)?|SUMMARY(?:\s+OF\s+THE\s+INVENTION)?|BRIEF\s+DESCRIPTION\s+OF(?:\s+THE)?\s+DRAWINGS|DETAILED\s+DESCRIPTION(?:\s+OF(?:\s+THE)?\s+(?:PREFERRED\s+)?EMBODIMENTS)?|FIELD\s+OF\s+THE\s+INVENTION|DESCRIPTION\s+OF\s+EMBODIMENTS|CROSS-REFERENCE\s+TO\s+RELATED\s+APPLICATIONS)\s*[:：\.]?|【\s*(?:技術分野|背景技術|発明の概要|発明の効果|図面の簡単な説明|発明を実施するための形態|実施例|符号の説明)\s*】|【\s*(?:기술분야|배경기술|발명의\s*내용|도면의\s*간단한\s*설명|발명을\s*실시하기\s*위한\s*구체적인\s*내용|부호의\s*설명)\s*】|(?:배\s*경\s*기\s*술|기\s*술\s*분\s*야|발\s*명\s*의\s*내\s*용|도\s*면\s*의\s*간\s*단\s*한\s*설\s*명|실\s*시\s*예))\s*$/i;
+    const HEADING_RE = /^(?:【\s*(?:技术领域|所属技术领域|背景技术|技术背景|现有技术|发明内容|实用新型内容|外观设计内容|发明公开|技术方案|有益效果|附图说明|附图简要说明|具体实施方式|具体实施例|实施方式|实施例|技術領域|所屬技術領域|先前技術|背景技術|現有技術|發明內容|新型內容|設計內容|創作內容|圖式簡單說明|實施方式|具體實施方式|實施例|符號說明|主要元件符號說明|符号の説明|符号の簡単な説明|부호의\s*설명|도면의\s*간단한\s*설명|발명의\s*내용|배경기술|기술분야|발명을\s*실시하기\s*위한\s*구체적인\s*내용)\s*】|(?:技术领域|背景技术|技术背景|发明内容|实用新型内容|外观设计内容|附图说明|附图简要说明|具体实施方式|实施方式|实施例|技術領域|所屬技術領域|先前技術|背景技術|現有技術|發明內容|新型內容|設計內容|創作內容|圖式簡單說明|實施方式|具體實施方式|實施例|符號說明|主要元件符號說明)\s*[:：]?|(?:TECHNICAL\s+FIELD|BACKGROUND(?:\s+OF\s+THE\s+INVENTION|\s+ART)?|SUMMARY(?:\s+OF\s+THE\s+INVENTION)?|BRIEF\s+DESCRIPTION\s+OF(?:\s+THE)?\s+DRAWINGS|DETAILED\s+DESCRIPTION(?:\s+OF(?:\s+THE)?\s+(?:PREFERRED\s+)?EMBODIMENTS)?|FIELD\s+OF\s+THE\s+INVENTION|DESCRIPTION\s+OF\s+EMBODIMENTS|CROSS-REFERENCE\s+TO\s+RELATED\s+APPLICATIONS)\s*[:：\.]?|【\s*(?:技術分野|背景技術|発明の概要|発明の効果|図面の簡単な説明|発明を実施するための形態|実施例|符号の説明)\s*】|【\s*(?:기술분야|배경기술|발명의\s*내용|도면의\s*간단한\s*설명|발명을\s*실시하기\s*위한\s*구체적인\s*내용|부호의\s*설명)\s*】|(?:배\s*경\s*기\s*술|기\s*술\s*분\s*야|발\s*명\s*의\s*내\s*용|도\s*면\s*의\s*간\s*단\s*한\s*설\s*명|실\s*시\s*예)|\[(?:先前技術文獻|專利文獻|非專利文獻|發明所欲解決之問題|解決問題之技術手段|對照先前技術之功效|技術手段|發明效果)\])\s*$/i;
 
     function extractOfficialNum(node, rawText) {
         // 1. 节点内部专属标号标签 (如 <b class="d_n">[0001]</b> 或 span.paragraph-num)
@@ -485,15 +551,29 @@ JS_EXTRACT_DESC_ORIGINAL = r"""() => {
             });
 
         let pendingHeadings = [];
+        let pendingOfficialNum = null; // 兼容“段号独占一个 div[p]、正文在下一行 div[p]”的版式（如台湾 TW 专利）
         let fallbackSeq = 0; // 仅当整篇文献完全无官方标号时使用的备用顺序号
 
         pNodes.forEach((node) => {
-            const rawText = (node.innerText || '').trim();
-            if (!rawText) return;
+            let rawText = (node.innerText || '').trim();
+            if (!rawText) {
+                // 若遇到纯图片/公式/表格节点（如 <img class="img-anchor">），且正有待认领的官方段号，保留占位说明防止段号断层
+                if (pendingOfficialNum != null && node.querySelector('img')) {
+                    const pStr = String(pendingOfficialNum).padStart(4, '0');
+                    let body = '【此处为官方内嵌图片/表格】';
+                    if (pendingHeadings.length > 0) {
+                        body = pendingHeadings.join('\n') + '\n' + body;
+                        pendingHeadings = [];
+                    }
+                    paras.push({ no: pStr, text: body });
+                    pendingOfficialNum = null;
+                }
+                return;
+            }
 
             const officialNum = extractOfficialNum(node, rawText);
 
-            // 检查是否为纯节标题（【背景技术】、【发明内容】、BACKGROUND 等）
+            // 检查是否为纯节标题（【背景技术】、【发明内容】、技術領域、[發明所欲解決之問題]、BACKGROUND 等）
             // 节标题绝对不分配独立段号，暂存并合并到紧随其后的首个正文段落
             const isHeading = officialNum == null && (
                 HEADING_RE.test(rawText) ||
@@ -501,13 +581,44 @@ JS_EXTRACT_DESC_ORIGINAL = r"""() => {
             );
 
             if (isHeading) {
-                let hText = rawText.startsWith('【') ? rawText : `【${rawText}】`;
+                let hText = (rawText.startsWith('【') || rawText.startsWith('[')) ? rawText : `【${rawText}】`;
                 pendingHeadings.push(hText);
                 return;
             }
 
-            // 若整篇文献存在官方标号，但当前节点没有官方段号（如德文附图列表、未标号续行、公式或开头发明名称）：
-            if (hasOfficialParagraphs && officialNum == null) {
+            // 1. 当前节点自带官方段号
+            if (officialNum != null) {
+                let cleanBody = stripParaPrefix(rawText);
+                // 若剥离段号后文本为空，说明这是一个独立段号标签节点（如 <b class="d_n">【0001】</b>），挂起等待下一节点认领
+                if (!cleanBody) {
+                    pendingOfficialNum = officialNum;
+                    return;
+                }
+                const pStr = String(officialNum).padStart(4, '0');
+                if (pendingHeadings.length > 0) {
+                    cleanBody = pendingHeadings.join('\n') + '\n' + cleanBody;
+                    pendingHeadings = [];
+                }
+                pendingOfficialNum = null;
+                paras.push({ no: pStr, text: cleanBody });
+                return;
+            }
+
+            // 2. 当前节点无官方段号，但上方存在待认领的独立段号节点（pendingOfficialNum）
+            if (pendingOfficialNum != null) {
+                const pStr = String(pendingOfficialNum).padStart(4, '0');
+                let cleanBody = rawText;
+                if (pendingHeadings.length > 0) {
+                    cleanBody = pendingHeadings.join('\n') + '\n' + cleanBody;
+                    pendingHeadings = [];
+                }
+                pendingOfficialNum = null;
+                paras.push({ no: pStr, text: cleanBody });
+                return;
+            }
+
+            // 3. 若整篇文献存在官方标号，且无待认领段号（如德文附图列表、未标号续行、公式或开头发明名称）：
+            if (hasOfficialParagraphs) {
                 if (paras.length > 0) {
                     // 追加合并至上一段
                     paras[paras.length - 1].text += '\n' + rawText;
@@ -518,25 +629,14 @@ JS_EXTRACT_DESC_ORIGINAL = r"""() => {
                 return; // 严禁执行 fallbackSeq++
             }
 
-            // 确定该段的最终标准段号 [XXXX]
-            let pStr = '';
-            if (officialNum != null) {
-                pStr = String(officialNum).padStart(4, '0');
-            } else {
-                fallbackSeq++;
-                pStr = String(fallbackSeq).padStart(4, '0');
-            }
-
-            // 清理正文中的前缀段号
+            // 4. 整篇无官方标号时的顺序号兜底
+            fallbackSeq++;
+            const pStr = String(fallbackSeq).padStart(4, '0');
             let cleanBody = stripParaPrefix(rawText);
-
-            // 若之前有暂存的节标题或开头无号前缀，前置合并到该正文段落中（保证视觉上节标题不丢失，但段号与智慧芽官方严格对齐）
             if (pendingHeadings.length > 0) {
-                const prefix = pendingHeadings.join('\n');
-                cleanBody = prefix + '\n' + cleanBody;
+                cleanBody = pendingHeadings.join('\n') + '\n' + cleanBody;
                 pendingHeadings = [];
             }
-
             if (cleanBody) {
                 paras.push({ no: pStr, text: cleanBody });
             }
@@ -567,7 +667,7 @@ JS_EXTRACT_DESC_TRANSLATION = r"""() => {
         return str.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
     }
 
-    const HEADING_RE = /^(?:【\s*(?:技术领域|所属技术领域|背景技术|技术背景|现有技术|发明内容|实用新型内容|外观设计内容|发明公开|技术方案|有益效果|附图说明|附图简要说明|具体实施方式|具体实施例|实施方式|实施例|符号の説明|符号の簡単な説明|부호의\s*설명|도면의\s*간단한\s*설명|발명의\s*내용|배경기술|기술분야|발명을\s*실시하기\s*위한\s*구체적인\s*내용)\s*】|(?:技术领域|背景技术|技术背景|发明内容|实用新型内容|外观设计内容|附图说明|附图简要说明|具体实施方式|实施方式|实施例)\s*[:：]?|(?:TECHNICAL\s+FIELD|BACKGROUND(?:\s+OF\s+THE\s+INVENTION|\s+ART)?|SUMMARY(?:\s+OF\s+THE\s+INVENTION)?|BRIEF\s+DESCRIPTION\s+OF(?:\s+THE)?\s+DRAWINGS|DETAILED\s+DESCRIPTION(?:\s+OF(?:\s+THE)?\s+(?:PREFERRED\s+)?EMBODIMENTS)?|FIELD\s+OF\s+THE\s+INVENTION|DESCRIPTION\s+OF\s+EMBODIMENTS|CROSS-REFERENCE\s+TO\s+RELATED\s+APPLICATIONS)\s*[:：\.]?|【\s*(?:技術分野|背景技術|発明の概要|発明の効果|図面の簡単な説明|発明を実施するための形態|実施例|符号の説明)\s*】|【\s*(?:기술분야|배경기술|발명의\s*내용|도면의\s*간단한\s*설명|발명을\s*실시하기\s*위한\s*구체적인\s*내용|부호의\s*설명)\s*】|(?:배\s*경\s*기\s*술|기\s*술\s*분\s*야|발\s*명\s*의\s*내\s*용|도\s*면\s*의\s*간\s*단\s*한\s*설\s*명|실\s*시\s*예))\s*$/i;
+    const HEADING_RE = /^(?:【\s*(?:技术领域|所属技术领域|背景技术|技术背景|现有技术|发明内容|实用新型内容|外观设计内容|发明公开|技术方案|有益效果|附图说明|附图简要说明|具体实施方式|具体实施例|实施方式|实施例|技術領域|所屬技術領域|先前技術|背景技術|現有技術|發明內容|新型內容|設計內容|創作內容|圖式簡單說明|實施方式|具體實施方式|實施例|符號說明|主要元件符號說明|符号の説明|符号の簡単な説明|부호의\s*설명|도면의\s*간단한\s*설명|발명의\s*내용|배경기술|기술분야|발명을\s*실시하기\s*위한\s*구체적인\s*내용)\s*】|(?:技术领域|背景技术|技术背景|发明内容|实用新型内容|外观设计内容|附图说明|附图简要说明|具体实施方式|实施方式|实施例|技術領域|所屬技術領域|先前技術|背景技術|現有技術|發明內容|新型內容|設計內容|創作內容|圖式簡單說明|實施方式|具體實施方式|實施例|符號說明|主要元件符號說明)\s*[:：]?|(?:TECHNICAL\s+FIELD|BACKGROUND(?:\s+OF\s+THE\s+INVENTION|\s+ART)?|SUMMARY(?:\s+OF\s+THE\s+INVENTION)?|BRIEF\s+DESCRIPTION\s+OF(?:\s+THE)?\s+DRAWINGS|DETAILED\s+DESCRIPTION(?:\s+OF(?:\s+THE)?\s+(?:PREFERRED\s+)?EMBODIMENTS)?|FIELD\s+OF\s+THE\s+INVENTION|DESCRIPTION\s+OF\s+EMBODIMENTS|CROSS-REFERENCE\s+TO\s+RELATED\s+APPLICATIONS)\s*[:：\.]?|【\s*(?:技術分野|背景技術|発明の概要|発明の効果|図面の簡単な説明|発明を実施するための形態|実施例|符号の説明)\s*】|【\s*(?:기술분야|배경기술|발명의\s*내용|도면의\s*간단한\s*설명|발명을\s*실시하기\s*위한\s*구체적인\s*내용|부호의\s*설명)\s*】|(?:배\s*경\s*기\s*술|기\s*술\s*분\s*야|발\s*명\s*의\s*내\s*용|도\s*면\s*의\s*간\s*단\s*한\s*설\s*명|실\s*시\s*예)|\[(?:先前技術文獻|專利文獻|非專利文獻|發明所欲解決之問題|解決問題之技術手段|對照先前技術之功效|技術手段|發明效果)\])\s*$/i;
 
     function extractOfficialNum(node, rawText) {
         const b = node.querySelector('b.d_n, span.paragraph-num, span.desc-p-num, span.num');
@@ -615,11 +715,24 @@ JS_EXTRACT_DESC_TRANSLATION = r"""() => {
             });
 
         let pendingHeadings = [];
+        let pendingOfficialNum = null;
         let fallbackSeq = 0;
 
         pNodes.forEach((node) => {
             const rawText = (node.innerText || '').trim();
-            if (!rawText) return;
+            if (!rawText) {
+                if (pendingOfficialNum != null && node.querySelector('img')) {
+                    const pStr = String(pendingOfficialNum).padStart(4, '0');
+                    let body = '【此处为官方内嵌图片/表格】';
+                    if (pendingHeadings.length > 0) {
+                        body = pendingHeadings.join('\n') + '\n' + body;
+                        pendingHeadings = [];
+                    }
+                    paras.push({ no: pStr, text: body });
+                    pendingOfficialNum = null;
+                }
+                return;
+            }
 
             const officialNum = extractOfficialNum(node, rawText);
 
@@ -629,12 +742,40 @@ JS_EXTRACT_DESC_TRANSLATION = r"""() => {
             );
 
             if (isHeading) {
-                let hText = rawText.startsWith('【') ? rawText : `【${rawText}】`;
+                let hText = (rawText.startsWith('【') || rawText.startsWith('[')) ? rawText : `【${rawText}】`;
                 pendingHeadings.push(hText);
                 return;
             }
 
-            if (hasOfficialParagraphs && officialNum == null) {
+            if (officialNum != null) {
+                let cleanBody = stripParaPrefix(rawText);
+                if (!cleanBody) {
+                    pendingOfficialNum = officialNum;
+                    return;
+                }
+                const pStr = String(officialNum).padStart(4, '0');
+                if (pendingHeadings.length > 0) {
+                    cleanBody = pendingHeadings.join('\n') + '\n' + cleanBody;
+                    pendingHeadings = [];
+                }
+                pendingOfficialNum = null;
+                paras.push({ no: pStr, text: cleanBody });
+                return;
+            }
+
+            if (pendingOfficialNum != null) {
+                const pStr = String(pendingOfficialNum).padStart(4, '0');
+                let cleanBody = rawText;
+                if (pendingHeadings.length > 0) {
+                    cleanBody = pendingHeadings.join('\n') + '\n' + cleanBody;
+                    pendingHeadings = [];
+                }
+                pendingOfficialNum = null;
+                paras.push({ no: pStr, text: cleanBody });
+                return;
+            }
+
+            if (hasOfficialParagraphs) {
                 if (paras.length > 0) {
                     paras[paras.length - 1].text += '\n' + rawText;
                 } else {
@@ -643,22 +784,13 @@ JS_EXTRACT_DESC_TRANSLATION = r"""() => {
                 return;
             }
 
-            let pStr = '';
-            if (officialNum != null) {
-                pStr = String(officialNum).padStart(4, '0');
-            } else {
-                fallbackSeq++;
-                pStr = String(fallbackSeq).padStart(4, '0');
-            }
-
+            fallbackSeq++;
+            const pStr = String(fallbackSeq).padStart(4, '0');
             let cleanBody = stripParaPrefix(rawText);
-
             if (pendingHeadings.length > 0) {
-                const prefix = pendingHeadings.join('\n');
-                cleanBody = prefix + '\n' + cleanBody;
+                cleanBody = pendingHeadings.join('\n') + '\n' + cleanBody;
                 pendingHeadings = [];
             }
-
             if (cleanBody) {
                 paras.push({ no: pStr, text: cleanBody });
             }
@@ -1103,14 +1235,18 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
                                 return
                             try:
                                 body = await resp.body()
-                                if not body or len(body) < 1500:
+                                # 安全图片校验：必须具备合法图像魔数头，防止硬编码 1500 字节误杀高度压缩的紧凑 1-bit 黑白附图（如千字节级图 1）
+                                if not body or len(body) < 30:
+                                    return
+                                if not (body.startswith(b'\x89PNG') or body.startswith(b'\xff\xd8') or body.startswith(b'GIF') or body.startswith(b'RIFF')):
                                     return
 
                                 is_abst = "data-abstract-image" in u or "abstract" in u.lower()
 
                                 # 解析图号用于自然升序排列
                                 m_d = re.search(r'D(\d{5})', clean_u, re.IGNORECASE)
-                                m_hda = re.search(r'HDA\d*?(\d{5})', clean_u, re.IGNORECASE)
+                                # 修正 HDA 匹配：精准提取文件名末尾的点前数字序号（避免贪婪误配开头共同前缀）
+                                m_hda = re.search(r'HDA.*?(\d{1,6})\.', clean_u, re.IGNORECASE)
                                 m_imgf = re.search(r'imgf(\d+)', clean_u, re.IGNORECASE)
                                 m_srep = re.search(r'srep(\d+)', clean_u, re.IGNORECASE)
                                 m_tail = re.search(r'_(\d{4})\.', clean_u, re.IGNORECASE)
@@ -1144,8 +1280,8 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
                     await page.goto(img_url, timeout=60000, wait_until='domcontentloaded')
                     await page.wait_for_timeout(3500)
 
-                    # 滚动多轮以触发整批懒加载
-                    for s_round in range(6):
+                    # 滚动多轮以触发整批懒加载（扩展滚动轮次以彻底加载全部图片）
+                    for s_round in range(8):
                         prev_cnt = len(collected_figs)
                         await page.evaluate(r'''() => {
                             const byClass = Array.from(document.querySelectorAll('div')).find(e => 
@@ -1160,7 +1296,7 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
                         }''')
                         await page.wait_for_timeout(1500)
                         cur_cnt = len(collected_figs)
-                        if cur_cnt > 0 and cur_cnt == prev_cnt and s_round >= 2:
+                        if cur_cnt > 0 and cur_cnt == prev_cnt and s_round >= 4:
                             break
 
                     # 排序：摘要附图排首位(0)，全文附图按自然数字升序(1, num)，其余排最后(2)
