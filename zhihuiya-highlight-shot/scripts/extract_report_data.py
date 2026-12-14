@@ -24,6 +24,7 @@ import sys
 import json
 import zipfile
 import argparse
+import unicodedata
 import xml.etree.ElementTree as ET
 
 NS = {
@@ -234,36 +235,50 @@ def extract_table_patents(doc_root, rel_map):
     return patents
 
 
+FIGURE_MARKER = re.compile(
+    r'(?:图|圖|図|도|figures?|figs?\.?|abbildung(?:en)?|abb\.?|рисун(?:ок|ка|ки)|рис\.?)\s*',
+    re.IGNORECASE,
+)
+FIGURE_NUMBER = re.compile(r'\d+')
+FIGURE_SEPARATOR = re.compile(r'(?:[、,和及与\-–~至到]|\s)+')
+
+
 def extract_figure_labels(text):
-    """从文本中提取引述的图号，如 图1a, 1b, 8, Fig. 1, 図1 等。"""
-    figs = []
-    if not text:
-        return figs
-    
-    # 模式 1: 中文 "图1a" / "图 1b" / "图1a、1b、8"
-    m_cn = re.findall(r'(?:图|附图|Fig\.?|FIG\.?|図|Abb\.?)\s*([0-9]{1,2}[a-z]?(?:[、,，和及与\-~至到\s]+[0-9]{1,2}[a-z]?)*)', text)
-    for m in m_cn:
-        sub_figs = re.split(r'[、,，和及与\-~至到\s]+', m)
-        for sf in sub_figs:
-            sf_clean = sf.strip()
-            if re.match(r'^\d{1,2}[a-z]?$', sf_clean):
-                if sf_clean not in figs:
-                    figs.append(sf_clean)
-
-    # 模式 2: 单独的 (参见图8) / (如图1a)
-    m_single = re.findall(r'[（(](?:参见|如图|见)?(?:图|Fig\.?|FIG\.?)\s*([0-9]{1,2}[a-z]?)[)）]', text)
-    for sf in m_single:
-        if sf not in figs:
-            figs.append(sf)
-
-    return figs
+    """提取多语种附图标记后的图号，保留紧跟数字的单字母分图号。"""
+    text = unicodedata.normalize('NFKC', text or '').lower()
+    labels = {}
+    for marker in FIGURE_MARKER.finditer(text):
+        previous = text[marker.start() - 1:marker.start()]
+        if (marker[0][0] not in '图圖図도' and previous.isalnum()
+                and unicodedata.east_asian_width(previous) not in ('W', 'F')):
+            continue
+        start = marker.end()
+        while number := FIGURE_NUMBER.match(text, start):
+            end = number.end()
+            # 单字母后缀与相邻正文词分开，例如「図2a」和「図2に示す」。
+            suffix = text[end:end + 1]
+            following = text[end + 1:end + 2]
+            if suffix.isalpha() and not following.isalnum() and unicodedata.east_asian_width(suffix) not in ('W', 'F'):
+                end += 1
+            digits = ''.join(str(unicodedata.decimal(char)) for char in number[0])
+            labels[digits + text[number.end():end]] = None
+            separator = FIGURE_SEPARATOR.match(text, end)
+            if not separator:
+                break
+            start = separator.end()
+    return list(labels)
 
 
 def extract_reviews_by_patent(doc_root):
     """从正文与单元格中解析每篇对比文件的下划线评述及全部引用段落。"""
+    para_pattern = re.compile(r'\[(\d{4})\]|【(\d{4})】')
     all_paras = []
     for p in doc_root.iterfind('.//w:p', NS):
-        p_text = ''.join(p.itertext()).strip()
+        runs = [
+            (r, ''.join(t.text or '' for t in r.findall('w:t', NS)))
+            for r in p.findall('.//w:r', NS)
+        ]
+        p_text = ''.join(txt for _, txt in runs)
         if not p_text:
             continue
 
@@ -271,19 +286,20 @@ def extract_reviews_by_patent(doc_root):
         if any(k in p_text for k in ['文献号', '公开号', '期刊卷号']) and any(k in p_text for k in ['公开日期', '相关段落', '关联度', '类型']):
             break
         
-        u_texts = []
-        for r in p.findall('.//w:r', NS):
-            rPr = r.find('w:rPr', NS)
-            if rPr is not None:
-                u = rPr.find('w:u', NS)
-                if u is not None and u.attrib.get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val', 'single') != 'none':
-                    txt = ''.join(r.itertext())
-                    if txt:
-                        u_texts.append(txt)
+        spans = []
+        offset = 0
+        for run, txt in runs:
+            u = run.find('w:rPr/w:u', NS)
+            if txt and u is not None and u.get(f"{{{NS['w']}}}val", 'single') != 'none':
+                if spans and spans[-1][1] == offset:
+                    spans[-1] = (spans[-1][0], offset + len(txt))
+                else:
+                    spans.append((offset, offset + len(txt)))
+            offset += len(txt)
         
         all_paras.append({
             'text': p_text,
-            'underlines': u_texts
+            'underlines': spans
         })
 
     reviews = {}  # ref_index -> list of para items
@@ -344,8 +360,9 @@ def extract_reviews_by_patent(doc_root):
             u_list = p_info['underlines']
 
             # 无论是否有下划线，只要正文提及了段落号 [00XX]，均收录至 all_mentioned_paras
-            for pm in re.finditer(r'[\[【](\d{4})[\]】]', txt):
-                all_mentioned_paras.add(pm.group(1))
+            anchors = list(para_pattern.finditer(txt))
+            mentioned = {m.group(1) or m.group(2) for m in anchors}
+            all_mentioned_paras.update(mentioned)
 
             # 提取正文评述中涉及的图号
             p_figs = extract_figure_labels(txt)
@@ -353,24 +370,25 @@ def extract_reviews_by_patent(doc_root):
                 if f not in review_figs:
                     review_figs.append(f)
 
-            # 提取段落号 [00XX]
-            para_m = re.search(r'[\[【](\d{4})[\]】]', txt)
-            para_no = para_m.group(1) if para_m else 'unknown'
-
             # 识别传统外国专利无段号时的“页/栏/行”引用（如“第3页第2栏”、“第4栏第15-25行”、“Col 2, Line 15”）
             page_col_m = re.findall(r'(?:第\s*[0-9一二三四五六七八九十]+\s*[页頁欄栏]|col(?:umn)?\.?\s*\d+|line\s*\d+|第\s*\d+\s*行)', txt, re.I)
             page_col_hint = ' '.join(page_col_m) if page_col_m else ''
 
-            if para_no == 'unknown' and not u_list:
-                # 若无段号且无下划线，仅保留评述正文首句概述
-                if not any(k in txt for k in ['公开了', '装置', '设备', '方法', '方案', '系统']):
-                    continue
+            # 按引文在 Word 段落中的位置绑定段号，段号本身不作为引文。
+            scoped = []
+            for start, end in u_list:
+                para_no = next(iter(mentioned)) if len(mentioned) == 1 else 'unknown'
+                for anchor in anchors:
+                    if anchor.start() >= end:
+                        break
+                    if start < anchor.start():
+                        scoped.append((para_no, txt[start:anchor.start()]))
+                    para_no = anchor.group(1) or anchor.group(2)
+                    start = max(start, anchor.end())
+                if start < end:
+                    scoped.append((para_no, txt[start:end]))
 
-            if para_no not in para_groups:
-                para_groups[para_no] = []
-
-            # 处理下划线
-            for raw_u in u_list:
+            for para_no, raw_u in scoped:
                 cleaned = clean_underline_text(raw_u)
                 if not cleaned:
                     continue
@@ -389,7 +407,7 @@ def extract_reviews_by_patent(doc_root):
                             'math_symbols': [s for s in math_symbols if len(s) >= 2 or s in ['Δ', '=']],
                             'need_deduce': (para_no == 'unknown')
                         }
-                        para_groups[para_no].append(hl_item)
+                        para_groups.setdefault(para_no, []).append(hl_item)
                         all_hls.append(hl_item)
 
         structured_reviews[ref_idx] = {

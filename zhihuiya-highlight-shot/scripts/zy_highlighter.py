@@ -5,19 +5,19 @@
 严格落实工业级标准：
 1. 统一视口与 Retina 2x 超清渲染：
    - 视口设定 1400px，device_scale_factor=2（物理像素翻倍至 2512px，打印分辨率达 412 DPI），彻底消灭放大发虚。
-2. 强制单栏全宽模式：
-   - 注入 CSS 锁死 .patent-app-view__desc 与 .patent-app__content-view 为 100%，屏蔽任何并排分栏。
+2. 说明书截图布局：
+   - 中文专利使用全宽单栏，外文专利使用左侧原文、右侧中文机翻的逐段对齐双栏。
 3. 严格标签流转与申请人提取：
    - 优先进入 /patent-view/abst（摘要页）提取官方准确的申请人全称与专利名称，再平滑切至说明书 /patent-view/desc。
-4. 强制选择“原文”（统一不使用译文）：
-   - 页面顶部语言栏必须选择“原文”，关闭全文机翻，确保法定证据源自官方公布原文。
+4. 语言选择：
+   - 中文专利选择“原文”，外文专利进入中文机翻对照视图后同步高亮两栏。
 5. 全语种（中文/英文/德文/日文/韩文/法文等）通用多层阶梯式高亮引擎：
    - Level 1: 中文专利（CN）直接在段落容器内精准匹配下划线文本。
    - Level 2: 外文专利（US/DE/JP/KR/EP/WO/FR等），报告为中文翻译件：
-     * 第一步：段落号（b.d_n[00XX]）100% 语言无关精准锚定段落 DOM；
+     * 第一步：优先用真实段号锚定正文，缺失时用引文反查 DOM 段落；
      * 第二步：全语种智能标点分句（兼容中文句号、日文句号、西文句号+空格、韩文等）；
-     * 第三步：提取下划线中的构件附图标记数字（如 5, 6, 100, 21a）与数学物理符号（Cc, Vc, Δ, +, - 等），在各句子中打分匹配最佳目标句；
-     * 第四步：若分句得分相同或为纯文字无数字，高亮承载核心论点的代表性句子（或主干句），确保视觉上 100% 出现清晰高亮；
+     * 第三步：使用完整构件号、步骤号、字母标识和英文短语给候选句打分；
+     * 第四步：对每条引文高亮所有证据达标的原文句子；
      * 第五步：严格仅对正文带下划线的段落高亮，正文仅作为背景提及、未划线的段落完整截取但不误加高亮。
 6. 彻底剔除左侧灰色侧边栏：
    - clip 严格基于正文卡片容器（left 约 144px），仅截取纯白正文。
@@ -30,15 +30,19 @@
 
 import os
 import re
-import sys
-import json
-import time
 import asyncio
+import unicodedata
 from PIL import Image
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
+if __package__:
+    from .extract_report_data import extract_figure_labels
+else:
+    from extract_report_data import extract_figure_labels
+
 VIEWPORT_WIDTH = 1400
-HIGHLIGHT_BG = "#ffeb3b"  # 亮黄色，反差鲜明且符合官方规范
 
 
 def get_browser_executable(preferred_path=None):
@@ -74,62 +78,82 @@ def get_browser_executable(preferred_path=None):
     return None
 
 
-JS_EXTRACT_APPLICANT = r'''() => {
-    function cleanName(n) {
-        if (!n) return '';
-        let s = n.replace(/^\[标\]/, '').replace(/\([^\)]+\)/g, '').replace(/（[^）]+）/g, '');
-        s = s.replace(/^(?:当前|原始)?申请(?:\(专利权\)|（专利权）)?人[\s:：\|\n]*/g, '');
-        s = s.replace(/^(?:当前|原始)?权利人[\s:：\|\n]*/g, '');
-        return s.trim();
+JS_SUMMARY_FIELDS = r'''
+    function summaryValue(text) {
+        const value = (text || '').trim();
+        return /^(?:[-—]+|暂无数据|暂无|加载中[.…]*|无法获取标题|未知申请人)$/u.test(value) ? '' : value;
     }
 
-    const leaves = Array.from(document.querySelectorAll('*')).filter(el => {
-        const t = (el.innerText || '').trim();
-        return el.children.length === 0 && (
-            t === '当前申请(专利权)人' || t === '原始申请(专利权)人' || t === '申请(专利权)人' || t === '申请人'
-        );
-    });
-    for (let leaf of leaves) {
-        let parent = leaf.parentElement;
-        for (let i = 0; i < 3 && parent; i++) {
-            const next = parent.nextElementSibling;
-            if (next) {
-                const val = cleanName(next.innerText || '');
-                if (val && !val.includes('发明人') && val.length >= 2) {
-                    return val;
-                }
-            }
-            parent = parent.parentElement;
+    function readApplicant() {
+        function cleanName(name) {
+            return summaryValue(name.replace(/^\[标\]/, '').replace(/\([^\)]+\)/g, '').replace(/（[^）]+）/g, '')
+                .replace(/^(?:当前|原始)?申请(?:\(专利权\)|（专利权）)?人[\s:：|\n]*/g, '')
+                .replace(/^(?:当前|原始)?权利人[\s:：|\n]*/g, ''));
         }
+
+        const labels = new Set(['当前申请(专利权)人', '原始申请(专利权)人', '申请(专利权)人', '申请人']);
+        const leaves = [...document.querySelectorAll('*')].filter(el =>
+            el.children.length === 0 && labels.has((el.innerText || '').trim()));
+        for (const leaf of leaves) {
+            let parent = leaf.parentElement;
+            for (let i = 0; i < 3 && parent; i++) {
+                const next = parent.nextElementSibling;
+                if (next) {
+                    const val = cleanName(next.innerText || '');
+                    if (val && !val.includes('发明人') && val.length >= 2) return val;
+                }
+                parent = parent.parentElement;
+            }
+        }
+        const text = document.body?.innerText || '';
+        const m = text.match(/(?:当前申请\(专利权\)人|原始申请\(专利权\)人|申请\(专利权\)人)[\s\S]{0,10}?\|\s*([^|\n\r]+)/);
+        if (m) {
+            const val = cleanName(m[1]);
+            if (val && !val.includes('发明人') && val.length >= 2) return val;
+        }
+        return '';
     }
-    const text = document.body ? document.body.innerText : '';
-    const m = text.match(/(?:当前申请\(专利权\)人|原始申请\(专利权\)人|申请\(专利权\)人)[\s\S]{0,10}?\|\s*([^\|\n\r]+)/);
-    if (m && m[1].trim()) {
-        const val = cleanName(m[1]);
-        if (val && !val.includes('发明人') && val.length >= 2) return val;
+
+    function readSummary() {
+        const titleSelector = '.patent-app__title-context, .patent-title, h1';
+        const tabTitle = document.title.match(/^\s*[A-Z0-9]+\s+(.+?)\s*-\s*专利详情页/u)?.[1];
+        const title = summaryValue(tabTitle) || [...document.querySelectorAll(titleSelector)]
+            .filter(el => el.getClientRects().length)
+            .map(el => summaryValue(el.innerText)).find(Boolean) || '';
+        return {title, applicant: readApplicant()};
     }
-    return '';
+'''
+
+JS_READ_SUMMARY = '() => {' + JS_SUMMARY_FIELDS + 'return readSummary();}'
+JS_SUMMARY_READY = '() => {' + JS_SUMMARY_FIELDS + '''
+    const {title, applicant} = readSummary();
+    return Boolean(title && applicant);
 }'''
 
 
 JS_FORCE_LAYOUT_AND_ORIGINAL = r'''() => {
     const style = document.createElement('style');
+    document.getElementById('zy-force-single-column')?.remove();
     style.id = 'zy-force-single-column';
     style.innerHTML = `
         .patent-app-view--split .patent-app-view__clms,
         .patent-app-view--split .patent-app-view__image,
         .patent-app-view--split .patent-app-view__split-right,
         .patent-app-view__column-layout .patent-app-view__right-col,
-        .patent-app-view__columns-right {
+        .patent-app-view__columns-right,
+        .translation-block {
             display: none !important;
         }
         .patent-app-view__desc,
         .patent-app__content-view,
         .patent-app-view__column-layout .patent-app-view__left-col,
         .patent-app-view--split .patent-app-view__left,
-        .patent-app-view__container {
+        .patent-app-view__container,
+        .orgin_desc,
+        .original_desc {
             width: 100% !important;
             max-width: 100% !important;
+            flex: 1 !important;
             background: #ffffff !important;
         }
         .zy-hl {
@@ -145,407 +169,705 @@ JS_FORCE_LAYOUT_AND_ORIGINAL = r'''() => {
 
     // 检查语言选择：如果是机翻/译文，切换回“原文”
     const spans = Array.from(document.querySelectorAll('span, button, a'));
-    const origBtn = spans.find(s => s.innerText && s.innerText.trim() === '原文');
+    const origBtn = spans.find(s => s.getClientRects().length && s.innerText?.trim() === '原文');
     if (origBtn && !origBtn.classList.contains('is-active')) {
         origBtn.click();
     }
 }'''
 
 
-JS_TRANSLATION_HIGHLIGHT = r'''(underlines) => {
-    const trans = document.querySelector('.translation-block');
-    if (!trans) return { count: 0, error: 'no trans' };
+# 原文和机翻共用段落索引、文本偏移和评分规则。
+JS_PARAGRAPH_DOM = r'''
+    const labelSelector = 'b.d_n, .paragraph-num, .desc-p-num';
+    const blockSelector = 'p, div, section, li';
+    const numberedSelector = '[p], [data-p]';
+    const paragraphPrefix = /^(?:\[(\d{4})\]|【(\d{4})】)\s*/u;
+    const loneNumber = /^(?:\[\d+\]|【\d+】|\d+)$/u;
+    const compactScript = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+    const han = /\p{Script=Han}/u;
 
-    let count = 0;
-    // 清理旧高亮
-    trans.querySelectorAll('mark.zy-trans-hl').forEach(m => {
-        const p = m.parentNode;
-        if (p) {
-            p.replaceChild(document.createTextNode(m.textContent), m);
-            p.normalize();
+    function normalize(text) {
+        return text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim()
+            .replace(/(?<=\p{Script=Han}) | (?=\p{Script=Han})/gu, '');
+    }
+
+    function visible(el) {
+        return el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    }
+
+    function descriptionRoot(translation) {
+        const column = document.querySelector(translation ? '[data-zy-column="trans"]' : '[data-zy-column="orig"]');
+        if (column) return column;
+        if (translation) return document.querySelector('.translation-block');
+        return ['.orgin_desc', '.original_desc', '.desc-render', '.patent-app-view__desc',
+                '.patent-app__content-view'].map(selector => document.querySelector(selector))
+            .find(el => el && visible(el));
+    }
+
+    function paragraphNumber(el) {
+        for (const attr of ['p', 'data-p']) {
+            const value = (el.getAttribute(attr) || '').normalize('NFKC').trim();
+            if (/^\d{1,6}$/.test(value)) return String(Number(value)).padStart(4, '0');
         }
-    });
+        const text = (el.innerText || '').normalize('NFKC').trim();
+        const prefix = text.match(paragraphPrefix);
+        if (prefix) return prefix[1] || prefix[2];
+        if (el.matches(labelSelector) && /^\d{1,6}$/.test(text)) {
+            return String(Number(text)).padStart(4, '0');
+        }
+        return null;
+    }
 
-    const divs = Array.from(trans.querySelectorAll('div[p], [data-p]'));
-    divs.forEach(el => {
-        if (el.querySelector('b.d_n') && (el.innerText || '').trim().length <= 10) return;
-
-        let text = el.innerText || '';
-        underlines.forEach(uItem => {
-            let uText = '';
-            let markers = [];
-            if (typeof uItem === 'string') {
-                uText = uItem;
-            } else if (uItem && typeof uItem === 'object') {
-                uText = uItem.segment || uItem.raw || '';
-                markers = uItem.markers || [];
+    function paragraphCatalog(root) {
+        if (!root) return [];
+        const translation = root.closest('.translation-block');
+        const blocks = [...root.querySelectorAll(blockSelector + ', ' + numberedSelector)]
+            .filter(el => visible(el) && el.closest('.translation-block') === translation);
+        const leaves = new Set(blocks.filter(el => !el.querySelector(blockSelector + ', ' + numberedSelector)));
+        const entries = new Map();
+        for (const el of blocks) {
+            // 容器的首段可能带编号，只在实际段落或显式属性上读取段号。
+            if (el.matches(numberedSelector) || leaves.has(el)) {
+                const number = paragraphNumber(el);
+                if (number) entries.set(el, {number, elements: [el]});
             }
-            const cleanU = (uText || '').trim();
-            if (!cleanU || cleanU.length < 2) return;
+        }
+        for (const label of root.querySelectorAll(labelSelector + ', span, b, strong')) {
+            if (!visible(label) || label.closest('.translation-block') !== translation) continue;
+            const siteLabel = label.matches(labelSelector);
+            if (!siteLabel && !loneNumber.test(normalize(label.innerText || ''))) continue;
+            const number = paragraphNumber(label);
+            const explicit = label.closest(numberedSelector);
+            const block = label.closest(blockSelector);
+            const el = explicit && entries.has(explicit) ? explicit
+                : leaves.has(block) ? block : label;
+            // 页面属性可能记录渲染序号，显式段号标签优先。
+            if (number && (siteLabel || !entries.has(el))) entries.set(el, {number, elements: [el]});
+        }
+        for (const [el, entry] of entries) {
+            const parent = entries.get(el.parentElement?.closest(numberedSelector));
+            if (parent?.number === entry.number) entries.delete(el);
+        }
 
-            // 1. 直接精确字面包含
-            if (text.includes(cleanU)) {
-                el.innerHTML = el.innerHTML.replaceAll(cleanU, `<mark class="zy-trans-hl" style="background-color: #ffeb3b; color: #000; padding: 1px 3px; border-radius: 2px; font-weight: 500;">${cleanU}</mark>`);
-                count++;
-                text = el.innerText || '';
-            } else {
-                // 2. 切分核心短语匹配 (大模型意译长句切分)
-                const parts = cleanU.split(/[,，。、：:；;\s]+/).filter(w => w.length >= 3);
-                parts.forEach(part => {
-                    if (text.includes(part)) {
-                        el.innerHTML = el.innerHTML.replaceAll(part, `<mark class="zy-trans-hl" style="background-color: #ffeb3b; color: #000; padding: 1px 3px; border-radius: 2px; font-weight: 500;">${part}</mark>`);
-                        count++;
-                        text = el.innerText || '';
-                    }
-                });
-
-                // 3. 【大模型译文柔性吸附】：基于附图标记数字在段落内向外扩展特征词高亮
-                if (markers && markers.length > 0) {
-                    markers.forEach(m => {
-                        const mStr = String(m).trim();
-                        if (!mStr) return;
-                        const reg = new RegExp(`[\\u4e00-\\u9fa5A-Za-z0-9_]{1,6}${mStr}[\\u4e00-\\u9fa5A-Za-z0-9_]{0,4}`, 'g');
-                        const matches = text.match(reg);
-                        if (matches) {
-                            matches.forEach(mWord => {
-                                if (!mWord.includes('图') && mWord.length >= 2 && text.includes(mWord)) {
-                                    el.innerHTML = el.innerHTML.replaceAll(mWord, `<mark class="zy-trans-hl" style="background-color: #ffeb3b; color: #000; padding: 1px 3px; border-radius: 2px; font-weight: 500;">${mWord}</mark>`);
-                                    count++;
-                                    text = el.innerText || '';
-                                }
-                            });
-                        }
-                    });
+        const claimed = new Set();
+        for (const [el, entry] of entries) {
+            const labelText = normalize(el.querySelector(labelSelector)?.innerText || el.innerText || '');
+            const text = normalize(el.innerText || '');
+            // 编号独占一行时，正文可能位于后续同级段落节点。
+            if (text !== labelText || !(loneNumber.test(text) || !text)) continue;
+            for (let sib = el.nextElementSibling; sib; sib = sib.nextElementSibling) {
+                if (entries.has(sib) || sib.matches(numberedSelector + ', h1,h2,h3,h4,h5,h6,hr')
+                    || [...sib.querySelectorAll(blockSelector + ', span, b, strong, ' + numberedSelector
+                        + ', ' + labelSelector)].some(child => entries.has(child) || child.matches(numberedSelector))) break;
+                if (!sib.matches(blockSelector + ', span')) break;
+                if (visible(sib) && (sib.innerText || '').trim()) {
+                    entry.elements.push(sib);
+                    claimed.add(sib);
+                    for (const nested of sib.querySelectorAll(blockSelector)) claimed.add(nested);
                 }
             }
-        });
-    });
-
-    return { count };
-}'''
-
-
-JS_DEDUCE_PARAS_FROM_TRANSLATION = r'''(items) => {
-    const trans = document.querySelector('.translation-block') || document.body;
-    
-    // 获取机翻容器中所有候选段落
-    let pNodes = Array.from(trans.querySelectorAll('div[p], [data-p]'));
-    if (pNodes.length === 0) {
-        const bList = Array.from(trans.querySelectorAll('b.d_n'));
-        if (bList.length > 0) {
-            pNodes = bList.map(b => b.parentElement).filter(Boolean);
         }
-    }
-    if (pNodes.length === 0) {
-        pNodes = Array.from(trans.querySelectorAll('p, div.desc-paragraph, div')).filter(el => {
-            const t = (el.innerText || '').trim();
-            return t.length >= 10 && el.children.length <= 4;
-        });
+        for (const el of leaves) {
+            if (!claimed.has(el) && !entries.has(el) && !el.closest(numberedSelector)
+                && !el.querySelector(labelSelector) && /[\p{L}\p{N}]/u.test(el.innerText || '')) {
+                entries.set(el, {number: null, elements: [el]});
+            }
+        }
+        return [...entries].sort(([a], [b]) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+            .map(([, entry], index) => ({...entry, key: entry.number || 'dom:' + (index + 1)}));
     }
 
-    // 格式化提取所有段落的智慧芽内部段号与纯文本
-    const paras = [];
-    pNodes.forEach((node, idx) => {
-        let pNo = node.getAttribute('p') || node.getAttribute('data-p');
-        if (!pNo) {
-            const b = node.querySelector('b.d_n, span.paragraph-num, span.desc-p-num');
-            if (b) {
-                const m = b.innerText.match(/\d{1,4}/);
-                if (m) pNo = m[0];
+    function findParaElement(paragraphs, key) {
+        return paragraphs.find(p => p.key === key);
+    }
+
+    function findParaTextElements(paragraphs, key) {
+        return findParaElement(paragraphs, key)?.elements || [];
+    }
+
+    function textMap(container) {
+        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+        const offsets = [];
+        let text = '';
+        let pendingSpace = null;
+        const grapheme = /.\p{M}*/suy;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            const parent = node.parentElement;
+            if (parent.closest(labelSelector + ', script, style, [hidden], [aria-hidden="true"]') || !visible(parent)) continue;
+            for (let start = 0; start < node.length;) {
+                // Compose base letters and combining marks before mapping the normalized offsets.
+                grapheme.lastIndex = start;
+                const char = grapheme.exec(node.data)[0];
+                const end = start + char.length;
+                const entry = {node, start, end};
+                const normalized = char.normalize('NFKC').toLowerCase();
+                if (/^\s+$/u.test(normalized)) {
+                    pendingSpace ||= entry;
+                } else {
+                    if (pendingSpace && text && !han.test(text.at(-1)) && !han.test(normalized[0])) {
+                        text += ' ';
+                        offsets.push(pendingSpace);
+                    }
+                    pendingSpace = null;
+                    text += normalized;
+                    for (let i = 0; i < normalized.length; i++) offsets.push(entry);
+                }
+                start = end;
             }
         }
-        if (!pNo) {
-            const m = (node.innerText || '').match(/^[\[【](\d{1,4})[\]】]/);
-            if (m) pNo = m[1];
-            else pNo = String(idx + 1);
+        const prefix = (text.match(paragraphPrefix)?.[0] || '').length;
+        return {text: text.slice(prefix), offsets: offsets.slice(prefix)};
+    }
+
+    function sentences(text) {
+        const result = [];
+        const endPattern = /(?:[。！!？?；;]+|[.．]+)[”’»」』）)\]]*/gu;
+        const abbreviation = /(?:^|[^\p{L}])(?:figs?|abb|bzw|ca|etc|dr|mr|mrs|prof|mme|mlle|p|pp|рис|стр|им|напр|\p{L})(?:\.\s*\p{L})*$/iu;
+        let start = 0;
+        for (const m of text.matchAll(endPattern)) {
+            const end = m.index + m[0].length;
+            if (m[0].startsWith('.') || m[0].startsWith('．')) {
+                const next = text[end] || '';
+                if (/\p{N}/u.test(text[m.index - 1] || '') && /\p{N}/u.test(next)) continue;
+                if (next && !/\s/u.test(next) && !compactScript.test(next)) continue;
+                if (text.slice(end).trim() && abbreviation.test(text.slice(start, m.index))) continue;
+            }
+            if (text.slice(start, end).trim()) result.push({start, end, text: text.slice(start, end)});
+            start = end;
         }
-        const pInt = parseInt(pNo, 10);
-        if (!isNaN(pInt) && pInt >= 1) {
-            const pStr = String(pInt).padStart(4, '0');
-            paras.push({
-                pStr: pStr,
-                pInt: pInt,
-                text: (node.innerText || '').trim(),
-                el: node
-            });
+        if (text.slice(start).trim()) result.push({start, end: text.length, text: text.slice(start)});
+        return result;
+    }
+
+    function features(text) {
+        const ids = new Set();
+        const numbers = new Set();
+        // Compact scripts can surround an identifier without separating spaces.
+        const spaced = text.replace(new RegExp(compactScript.source, 'gu'), ' ');
+        for (const [token] of spaced.matchAll(/\p{L}+[\p{L}\p{N}]*(?:[-_]\p{N}+[\p{L}\p{N}]*)?|\p{N}+(?:[.,]\p{N}+)?[\p{L}′']?/gu)) {
+            if (/^\p{N}/u.test(token)) numbers.add(token);
+            else if (/\p{N}/u.test(token) || /^\p{L}{1,3}$/u.test(token)) ids.add(token);
         }
-    });
-
-    const deducedParas = new Set();
-    const newParaGroups = {};
-
-    items.forEach(item => {
-        const seg = (item.segment || '').trim();
-        const markers = item.markers || [];
-        const mathSyms = item.math_symbols || [];
-        const pageCol = item.page_col_hint || '';
-        
-        let bestPara = null;
-        let bestScore = -1;
-
-        // 提取下划线中文片段中的核心关键词短语 (>= 3 字符)
-        const subPhrases = seg.split(/[,，。、：:；;\s]+/).map(s => s.trim()).filter(s => s.length >= 3);
-
-        paras.forEach(p => {
-            let score = 0;
-            const pt = p.text;
-
-            // 1. 完全包含下划线原句（超高置信度）
-            if (pt.includes(seg)) {
-                score += 100;
+        const phrases = new Set();
+        for (const m of text.matchAll(/\p{L}{2,}(?:[^\S\n]+\p{L}{2,})+/gu)) {
+            const words = m[0].split(/\s+/);
+            for (let i = 1; i < words.length; i++) {
+                if (words[i - 1].length + words[i].length >= 9) phrases.add(words[i - 1] + ' ' + words[i]);
             }
+        }
+        return {ids, numbers, phrases};
+    }
 
-            // 2. 附图标记数字命中（每个零件数字 +12 分）
-            markers.forEach(m => {
-                if (m && pt.includes(m)) score += 12;
-            });
+    function literalRanges(text, quote, unicodeBoundaries) {
+        if (!/\p{L}/u.test(quote) || quote.replace(/[^\p{L}\p{N}]/gu, '').length < 3) return [];
+        const ranges = [];
+        const token = unicodeBoundaries ? /[\p{L}\p{M}\p{N}_]/u : /[a-z\d_]/u;
+        const boundary = char => token.test(char) && (!unicodeBoundaries || !compactScript.test(char));
+        const quoteChars = [...quote];
+        for (let start = text.indexOf(quote); start >= 0; start = text.indexOf(quote, start + 1)) {
+            const end = start + quote.length;
+            const before = text.slice(Math.max(0, start - 2), start).match(/.$/su)?.[0] || '';
+            const after = String.fromCodePoint(text.codePointAt(end) ?? 0);
+            if (boundary(quoteChars[0]) && boundary(before)) continue;
+            if (boundary(quoteChars.at(-1)) && boundary(after)) continue;
+            if (/\p{N}$/u.test(quote) && /^(?:[.,]\p{N}|[′'])/u.test(text.slice(end))) continue;
+            ranges.push({start, end, score: 1});
+        }
+        return ranges;
+    }
 
-            // 3. 数学/工程符号命中
-            mathSyms.forEach(sym => {
-                if (sym && pt.includes(sym)) score += 6;
-            });
+    function comparable(text) {
+        const chars = [...text.normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '')];
+        return {chars, letters: new Set(chars),
+            pairs: new Set(chars.slice(1).map((char, i) => chars[i] + char)),
+            hanLetters: new Set(chars.filter(char => han.test(char))),
+            hanCount: chars.filter(char => han.test(char)).length};
+    }
 
-            // 4. 核心关键词短语命中（每个技术短语 +5 分）
-            subPhrases.forEach(sp => {
-                if (sp && pt.includes(sp)) score += 5;
-            });
+    function shared(a, b) {
+        return [...a].filter(value => b.has(value)).length;
+    }
 
-            // 5. 页码/栏号引用提示命中
-            if (pageCol && pt.includes(pageCol)) {
-                score += 15;
+    function similarity(a, b, pairs) {
+        if (a.chars.length < 5 || b.chars.length < 5 || !pairs) return 0;
+        const bigram = 2 * pairs / (a.pairs.size + b.pairs.size);
+        // 只对已有连续文本证据的候选计算 LCS。
+        if (bigram < 0.08) return 0;
+        const row = new Uint32Array(b.chars.length + 1);
+        for (const char of a.chars) {
+            let diagonal = 0;
+            for (let j = 1; j < row.length; j++) {
+                const prev = row[j];
+                row[j] = char === b.chars[j - 1] ? diagonal + 1 : Math.max(row[j - 1], prev);
+                diagonal = prev;
             }
+        }
+        const ordered = 2 * row.at(-1) / (a.chars.length + b.chars.length);
+        const baseline = 0.55 * bigram + 0.45 * ordered;
+        if (bigram < 0.22 || Math.min(a.hanCount, b.hanCount) < 12) return baseline;
+        const unigram = 2 * shared(a.letters, b.letters) / (a.letters.size + b.letters.size);
+        return Math.max(baseline, 0.40 * bigram + 0.40 * ordered + 0.20 * unigram);
+    }
 
-            if (score > bestScore) {
-                bestScore = score;
-                bestPara = p;
-            }
+    function sentenceScore(quote, candidate, translation, numberFreq) {
+        const ids = shared(quote.features.ids, candidate.features.ids);
+        const quoteSteps = [...quote.features.ids].filter(id => /\p{L}\p{N}/u.test(id));
+        const steps = quoteSteps.filter(id => candidate.features.ids.has(id)).length;
+        if (quoteSteps.length && !steps && [...candidate.features.ids].some(id => /\p{L}\p{N}/u.test(id))) return 0;
+        const matchedNums = [...quote.features.numbers].filter(n => candidate.features.numbers.has(n));
+        const numbers = matchedNums.length;
+        const uniqueStrongNum = matchedNums.some(n => {
+            const digits = n.replace(/[^\p{N}]/gu, '');
+            const freq = numberFreq ? (numberFreq.get(n) || 0) : 99;
+            return (digits.length >= 2 && freq === 1) || (digits.length >= 3 && freq <= 2);
         });
-
-        if (bestPara && bestScore >= 10) {
-            const pNo = bestPara.pStr;
-            deducedParas.add(pNo);
-            if (!newParaGroups[pNo]) newParaGroups[pNo] = [];
-            const newItem = Object.assign({}, item, { para_no: pNo });
-            newParaGroups[pNo].push(newItem);
+        const phrases = shared(quote.features.phrases, candidate.features.phrases);
+        if (!translation) {
+            if (!steps && numbers < 2 && !uniqueStrongNum && !phrases && !(ids >= 2 && numbers)) return 0;
+            const base = 0.58 * steps + 0.25 * numbers + 0.27 * (ids - steps) + 0.55 * phrases;
+            return Math.min(0.92, uniqueStrongNum ? Math.max(base, 0.55) : base);
         }
-    });
+        const lexical = candidate.lexical;
+        const evidence = Math.min(0.32, 0.19 * steps + 0.07 * (ids - steps) + 0.11 * numbers);
+        if (lexical < 0.22) {
+            if ((steps && numbers) || (numbers >= 2 && lexical >= 0.12) || (uniqueStrongNum && lexical >= 0.15)) return 0.56;
+            return 0;
+        }
+        return Math.min(0.95, lexical + evidence);
+    }
 
-    const targetList = Array.from(deducedParas).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+    function characterize(text) {
+        return {text, features: features(text), comparable: comparable(text)};
+    }
+
+    function quoteText(item) {
+        return normalize(typeof item === 'string' ? item : item?.segment || item?.raw || '')
+            .replace(paragraphPrefix, '');
+    }
+
+    function matchRanges(text, quote, mode, candidates) {
+        if (!quote) return [];
+        const exact = literalRanges(text, quote, mode !== 'literal');
+        if (exact.length) return exact;
+        const numberFreq = new Map();
+        for (const c of candidates) {
+            for (const n of c.features.numbers) {
+                numberFreq.set(n, (numberFreq.get(n) || 0) + 1);
+            }
+        }
+        const ranges = [];
+        for (const part of sentences(quote)) {
+            const excerpt = part.text.trim().replace(paragraphPrefix, '');
+            const literal = literalRanges(text, excerpt.replace(/[。．.!！?？；;]+$/u, ''), mode !== 'literal');
+            if (literal.length || mode === 'literal') {
+                ranges.push(...literal);
+                continue;
+            }
+            const sample = characterize(excerpt);
+            const isTranslation = mode === 'translation';
+            const scored = candidates.map(candidate => {
+                const lexical = isTranslation ? similarity(sample.comparable, candidate.comparable,
+                    shared(sample.comparable.pairs, candidate.comparable.pairs)) : 0;
+                return {
+                    start: candidate.start, end: candidate.end, lexical,
+                    score: sentenceScore(sample, {...candidate, lexical}, isTranslation, numberFreq)
+                };
+            });
+            if (mode === 'translation') {
+                scored.sort((a, b) => b.score - a.score);
+                const [best, next] = scored;
+                if (best?.score >= 0.55 && best.score - (next?.score || 0) >= 0.04) {
+                    const lexicalRunnerUp = Math.max(0, ...scored.slice(1).map(range => range.lexical));
+                    best.sync = best.lexical >= 0.55 && best.lexical - lexicalRunnerUp >= 0.10;
+                    ranges.push(best);
+                }
+            } else {
+                ranges.push(...scored.filter(range => range.score >= 0.50));
+            }
+        }
+        return ranges;
+    }
+
+    function sentenceCandidates(text) {
+        return sentences(text).map(sentence => ({...sentence, ...characterize(sentence.text)}));
+    }
+
+    function highlightRanges({text, offsets}, ranges, highlightClass) {
+        ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+        const merged = [];
+        for (const {start, end} of ranges) {
+            const last = merged.at(-1);
+            if (last && start < last.end) last.end = Math.max(last.end, end);
+            else merged.push({start, end});
+        }
+        // 逆序切分节点，保留加粗等原有内联结构及前方偏移。
+        for (const range of merged.reverse()) {
+            while (range.start < range.end && text[range.start] === ' ') range.start++;
+            for (let i = range.end - 1; i >= range.start;) {
+                if (!offsets[i]) {
+                    i--;
+                    continue;
+                }
+                const {node, end} = offsets[i];
+                let start = offsets[i].start;
+                while (--i >= range.start && offsets[i]?.node === node) start = offsets[i].start;
+                if (node.parentElement.closest('.zy-hl, .zy-trans-hl')) continue;
+                node.splitText(end);
+                const selected = node.splitText(start);
+                const span = document.createElement('span');
+                span.className = highlightClass;
+                selected.replaceWith(span);
+                span.append(selected);
+            }
+        }
+        return merged.length;
+    }
+
+    function paragraphTextMap(paragraph) {
+        const offsets = [];
+        const parts = [];
+        for (const el of paragraph.elements) {
+            const map = textMap(el);
+            if (!map.text) continue;
+            if (parts.length) offsets.push(null);
+            for (const offset of map.offsets) offsets.push(offset);
+            parts.push(map.text);
+        }
+        const text = parts.join('\n');
+        return {text, offsets, candidates: sentenceCandidates(text), ranges: []};
+    }
+'''
+
+
+JS_RESOLVE_PARAGRAPHS = r'''(args) => {
+''' + JS_PARAGRAPH_DOM + r'''
+    const paragraphs = paragraphCatalog(descriptionRoot(args.translation));
+    const realNumbers = new Set(paragraphs.map(p => p.number).filter(Boolean));
+    const mode = args.translation ? 'translation' : args.isChinese ? 'literal' : 'original';
+    let searchable;
+    const matches = args.requests.map(({number, item}) => {
+        if (realNumbers.has(number)) return {key: number, score: 2};
+        const quote = quoteText(item);
+        if (!quote) return null;
+        searchable ||= paragraphs.map(p => ({
+            key: p.key,
+            elements: p.elements.map(el => {
+                const {text} = textMap(el);
+                return {text, candidates: mode === 'literal' ? [] : sentenceCandidates(text)};
+            })
+        }));
+        const scored = searchable.map(p => ({
+            key: p.key,
+            score: Math.max(0, ...p.elements.flatMap(({text, candidates}) =>
+                matchRanges(text, quote, mode, candidates).map(range => range.score)))
+        })).filter(p => p.score > 0).sort((a, b) => b.score - a.score);
+        // 全文反查时，两段证据接近就视为无法唯一定段。
+        if (scored.length && (!scored[1] || scored[0].score - scored[1].score >= 0.07)) return scored[0];
+        return null;
+    });
     return {
-        target_paras: targetList,
-        para_groups: newParaGroups
+        paragraphs: paragraphs.map(({key, number}) => ({key, number})),
+        resolved_paras: [...realNumbers],
+        matches
     };
 }'''
 
 
+JS_CLEAR_HIGHLIGHTS = r'''
+    function clearHighlights(root, translation) {
+        if (!root) return;
+        for (const span of root.querySelectorAll('.zy-hl, .zy-trans-hl')) {
+            if (Boolean(span.closest('.translation-block')) !== translation) continue;
+            const parent = span.parentNode;
+            span.replaceWith(...span.childNodes);
+            parent.normalize();
+        }
+    }
+'''
+
 JS_UNIVERSAL_HIGHLIGHT = r'''(args) => {
-    const paraGroups = args.paraGroups || {};
-    const isChinesePatent = args.isChinesePatent;
-    const highlightBg = args.highlightBg || '#ffeb3b';
-
-    let matched = 0;
-    let crossAligned = 0;
-    let missed = 0;
-
-    // 清理旧高亮
-    document.querySelectorAll('span.zy-hl').forEach(sp => {
-        const p = sp.parentNode;
-        if (p) {
-            p.replaceChild(document.createTextNode(sp.textContent), sp);
-            p.normalize();
+''' + JS_PARAGRAPH_DOM + JS_CLEAR_HIGHLIGHTS + r'''
+    const root = descriptionRoot(false);
+    clearHighlights(root, false);
+    const paragraphs = paragraphCatalog(root);
+    let count = 0;
+    for (const [key, items] of Object.entries(args.paraGroups)) {
+        for (const el of findParaTextElements(paragraphs, key)) {
+            const map = textMap(el);
+            const ranges = items.flatMap(item => matchRanges(map.text, quoteText(item), 'literal', []));
+            count += highlightRanges(map, ranges, 'zy-hl');
         }
+    }
+    return {count};
+}'''
+
+JS_BILINGUAL_HIGHLIGHT = r'''(requests) => {
+''' + JS_PARAGRAPH_DOM + JS_CLEAR_HIGHLIGHTS + r'''
+    function prepareColumn(translation) {
+        const root = descriptionRoot(translation);
+        clearHighlights(root, translation);
+        const paragraphs = paragraphCatalog(root);
+        const maps = new Map();
+        for (const request of requests) {
+            const key = translation ? request.trans : request.orig;
+            const paragraph = findParaElement(paragraphs, key);
+            if (request.item && paragraph && !maps.has(key)) maps.set(key, paragraphTextMap(paragraph));
+        }
+        return maps;
+    }
+
+    function alignedSentence(quote, original, translated, hits) {
+        if (hits.length !== 1) return null;
+        const [hit] = hits;
+        if (!hit.sync && !(hit.score === 1 && comparable(quote).chars.length >= 12)) return null;
+        const index = translated.candidates.findIndex(s => s.start <= hit.start && hit.end <= s.end);
+        if (index < 0) return null;
+        const target = translated.candidates[index];
+        // 日文和中文即使分句数不同，仍可用共有汉字找到唯一的原文候选。
+        if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(original.text)) {
+            const targetHan = target.comparable.hanLetters;
+            const [best, next] = original.candidates.map(sentence => {
+                const sourceHan = sentence.comparable.hanLetters;
+                const common = shared(sourceHan, targetHan);
+                const score = common >= 4 ? 2 * common / (sourceHan.size + targetHan.size) : 0;
+                return {sentence, score};
+            }).sort((a, b) => b.score - a.score);
+            if (best?.score >= 0.30 && best.score - (next?.score || 0) >= 0.15) return best.sentence;
+        }
+        if (original.candidates.length !== translated.candidates.length) return null;
+        // 句序一致时，字数扩张和缩写造成的长度差不应影响句序对应。
+        return original.candidates[index];
+    }
+
+    const originals = prepareColumn(false);
+    const translations = prepareColumn(true);
+    let synced = 0;
+    for (const {orig, trans, item} of requests) {
+        const original = originals.get(orig);
+        const translated = translations.get(trans);
+        const quote = quoteText(item);
+        if (!quote) continue;
+        const right = translated ? matchRanges(translated.text, quote, 'translation', translated.candidates) : [];
+        const left = original ? matchRanges(original.text, quote, 'original', original.candidates) : [];
+        if (translated) translated.ranges.push(...right);
+        if (original && translated && !left.length) {
+            const aligned = alignedSentence(quote, original, translated, right);
+            if (aligned) {
+                left.push(aligned);
+                synced++;
+            }
+        }
+        if (original) original.ranges.push(...left);
+    }
+    const paint = (column, className) => [...column.values()].reduce(
+        (count, map) => count + highlightRanges(map, map.ranges, className), 0);
+    return {orig: paint(originals, 'zy-hl'), trans: paint(translations, 'zy-trans-hl'), synced};
+}'''
+
+JS_BILINGUAL_COLUMNS = r'''
+    const hasContent = el => el.getClientRects().length && el.innerText.trim()
+        && !el.closest('[aria-busy="true"]');
+    const original = [...document.querySelectorAll('.orgin_desc, .original_desc')]
+        .find(el => !el.closest('.translation-block') && hasContent(el));
+    const translation = [...document.querySelectorAll('.translation-block')].find(hasContent);
+'''
+
+
+JS_BILINGUAL_READY = '() => {' + JS_BILINGUAL_COLUMNS + 'return Boolean(original && translation);}'
+
+
+JS_BILINGUAL_LAYOUT = r'''() => {
+''' + JS_BILINGUAL_COLUMNS + r'''
+    if (!original || !translation || original.contains(translation)) {
+        throw new Error('无法定位独立且可见的原文与机翻栏');
+    }
+    let row = original.parentElement;
+    while (!row.contains(translation)) row = row.parentElement;
+
+    // 展平两栏之间的包装层，保留正文节点及其段落顺序。
+    for (const [column, side] of [[original, 'orig'], [translation, 'trans']]) {
+        column.dataset.zyColumn = side;
+        for (let branch = column.parentElement; branch !== row; branch = branch.parentElement) {
+            branch.setAttribute('data-zy-column-wrapper', '');
+        }
+    }
+    row.setAttribute('data-zy-bilingual-row', '');
+    for (let parent = row.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.setAttribute('data-zy-bilingual-parent', '');
+    }
+
+    const style = document.createElement('style');
+    style.textContent = `
+        .patsnap-biz-header, .patent-view-sub-nav,
+        :is([data-zy-bilingual-row], [data-zy-column-wrapper]) > :not([data-zy-column], [data-zy-column-wrapper]) {
+            display: none !important;
+        }
+        :is(.patent-app-view__clms, .patent-app-view__image, .patent-app-view__split-right,
+            .patent-app-view__right-col, .patent-app-view__columns-right):not(
+                [data-zy-column], [data-zy-column-wrapper], [data-zy-bilingual-row], [data-zy-bilingual-parent]) {
+            display: none !important;
+        }
+        [data-zy-column-wrapper] { display: contents !important; }
+        :is(html, body):has([data-zy-bilingual-row]) {
+            height: auto !important;
+            max-height: none !important;
+            overflow: visible !important;
+        }
+        [data-zy-bilingual-parent], [data-zy-bilingual-row], [data-zy-column] {
+            box-sizing: border-box !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            min-width: 0 !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow: visible !important;
+            position: static !important;
+        }
+        [data-zy-bilingual-row] {
+            display: flex !important;
+            flex-flow: row nowrap !important;
+            align-items: flex-start !important;
+            gap: 12px !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            background: #fff !important;
+        }
+        [data-zy-column] {
+            display: block !important;
+            flex: 1 1 50% !important;
+            margin: 0 !important;
+            padding: 0 10px !important;
+            overflow-wrap: anywhere;
+            background: #fff !important;
+        }
+        .zy-hl, .zy-trans-hl {
+            background-color: #ffeb3b !important;
+            color: #000000 !important;
+            padding: 1px 3px !important;
+            border-radius: 2px !important;
+            font-weight: 500 !important;
+            display: inline !important;
+        }
+    `;
+    document.head.appendChild(style);
+}'''
+
+
+JS_BILINGUAL_CAPTURE = r'''(cluster) => {
+''' + JS_PARAGRAPH_DOM + r'''
+    const columns = [false, true].map(translation => {
+        const paragraphs = paragraphCatalog(descriptionRoot(translation));
+        const owners = new Map(paragraphs.flatMap(paragraph => paragraph.elements.map(el => [el, paragraph])));
+        return {paragraphs, owners};
     });
-
-    function findParaTextElements(pNum) {
-        if (!pNum || pNum === 'unknown') return [];
-        const pInt = parseInt(pNum, 10);
-        const pStr = String(pInt).padStart(4, '0');
-        const pads = ['[' + pStr + ']', '【' + pStr + '】'];
-
-        const bNodes = Array.from(document.querySelectorAll('b.d_n, span.paragraph-num, span.desc-p-num, div, p'));
-        let bEl = null;
-        for (let b of bNodes) {
-            const t = (b.innerText || '').trim();
-            if (pads.includes(t) || t === `[${pStr}]` || t === `【${pStr}】` || t === `[${pNum}]` || t === `【${pNum}】`) {
-                bEl = b;
-                break;
-            }
+    const output = document.createElement('main');
+    const inlineTags = new Set(['B', 'STRONG', 'I', 'EM', 'SUB', 'SUP', 'BR']);
+    function copyText(node, parent, owners, paragraph) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            parent.append(node.cloneNode());
+        } else if (node.nodeType === Node.ELEMENT_NODE && visible(node) &&
+            !node.matches('script, style, [hidden], [aria-hidden="true"]') &&
+            (!owners.has(node) || owners.get(node) === paragraph)) {
+            const tag = inlineTags.has(node.tagName) ? node.tagName : node.matches(blockSelector) ? 'div' : 'span';
+            const copy = document.createElement(tag);
+            if (node.matches('.zy-hl, .zy-trans-hl')) copy.className = 'highlight';
+            if (node.matches(labelSelector)) copy.classList.add('paragraph-number');
+            parent.append(copy);
+            for (const child of node.childNodes) copyText(child, copy, owners, paragraph);
         }
-        if (!bEl) {
-            for (let b of bNodes) {
-                const t = (b.innerText || '').trim();
-                if (t.includes(pStr) || t.includes(pNum)) {
-                    bEl = b;
-                    break;
-                }
-            }
-        }
-        if (!bEl) return [];
-
-        let pContainer = (bEl.tagName === 'B' || bEl.tagName === 'SPAN') ? bEl.parentElement : bEl;
-        // 关键：若容器仅有段号本身（如日文说明书），正文在后续兄弟节点中
-        if (pContainer.innerText.trim().length <= 10) {
-            const textEls = [];
-            let sib = pContainer.nextElementSibling;
-            while (sib) {
-                const st = sib.innerText.trim();
-                if (/^[\[【]\d{4}[\]】]/.test(st)) break;
-                textEls.push(sib);
-                sib = sib.nextElementSibling;
-            }
-            return textEls.length > 0 ? textEls : [pContainer];
-        }
-        return [pContainer];
     }
-
-    function highlightTextInElement(container, searchStr) {
-        if (!container || !searchStr || searchStr.length < 2) return false;
-        // 1. innerHTML 精确包含
-        if (container.innerHTML.includes(searchStr)) {
-            container.innerHTML = container.innerHTML.replace(searchStr, `<span class="zy-hl">${searchStr}</span>`);
-            return true;
-        }
-        // 2. 拆分子词包含
-        const coreWords = searchStr.split(/[()=Δ/\s\n\r\t，,。、：:；;]/).map(s => s.trim()).filter(s => s.length >= 8);
-        for (let word of coreWords) {
-            if (container.innerHTML.includes(word)) {
-                container.innerHTML = container.innerHTML.replace(word, `<span class="zy-hl">${word}</span>`);
-                return true;
-            }
-        }
-        // 3. TreeWalker 文本节点替换
-        try {
-            const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
-            let node;
-            while ((node = walker.nextNode())) {
-                if (node.parentNode && node.parentNode.classList && node.parentNode.classList.contains('zy-hl')) continue;
-                const val = node.nodeValue;
-                const idx = val.indexOf(searchStr);
-                if (idx !== -1) {
-                    const span = document.createElement('span');
-                    span.className = 'zy-hl';
-                    span.textContent = searchStr;
-                    const afterText = val.substring(idx + searchStr.length);
-                    node.nodeValue = val.substring(0, idx);
-                    node.parentNode.insertBefore(span, node.nextSibling);
-                    if (afterText) {
-                        node.parentNode.insertBefore(document.createTextNode(afterText), span.nextSibling);
-                    }
-                    return true;
-                }
-            }
-        } catch (e) {}
-        return false;
-    }
-
-    // 全语种分句正则（西文句号+空格、中日英句号、问叹号）
-    const SENTENCE_SPLIT_REGEX = /(?<=[。！？\n])|(?<=[.!?])\s+(?=[A-Z0-9\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af])/;
-
-    for (let paraNo in paraGroups) {
-        const rawItems = paraGroups[paraNo] || [];
-        if (!rawItems || rawItems.length === 0) continue;
-
-        const containers = findParaTextElements(paraNo);
-        if (!containers || containers.length === 0) {
-            missed += rawItems.length;
-            continue;
-        }
-
-        const items = rawItems.slice().sort((a, b) => (b.segment || '').length - (a.segment || '').length);
-
-        for (let item of items) {
-            const seg = (item.segment || '').trim();
-            const markers = item.markers || [];
-            const mathSyms = item.math_symbols || [];
-            let ok = false;
-
-            for (let container of containers) {
-                if (ok) break;
-
-                // 模式 A: 中文专利，直接字面高亮 + 穿透内联标签容错
-                if (isChinesePatent) {
-                    if (highlightTextInElement(container, seg)) {
-                        ok = true;
-                        matched++;
-                    } else {
-                        // 1. 拆分子句或关键词高亮
-                        const subParts = seg.split(/[ ，,。、：:；;\s]+/).map(s => s.trim()).filter(s => s.length >= 3);
-                        for (let sp of subParts) {
-                            if (highlightTextInElement(container, sp)) {
-                                ok = true;
-                                matched++;
-                            }
-                        }
-                        // 2. 穿透附图标签容错：若含有数字标记，匹配包含该标记的特征词
-                        if (!ok && markers.length > 0) {
-                            const cText = (container.innerText || '');
-                            for (let m of markers) {
-                                if (cText.includes(m)) {
-                                    // 提取标记周围的词
-                                    const mRegex = new RegExp(`[\\u4e00-\\u9fa5A-Za-z0-9_]{1,6}${m}[\\u4e00-\\u9fa5A-Za-z0-9_]{0,4}`);
-                                    const mMatch = cText.match(mRegex);
-                                    if (mMatch && highlightTextInElement(container, mMatch[0])) {
-                                        ok = true;
-                                        matched++;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // 模式 B: 多语种外文专利（跨语言对齐）
-                    if (/[a-zA-Z]{4,}/.test(seg) && highlightTextInElement(container, seg)) {
-                        ok = true;
-                        matched++;
-                    } else {
-                        const fullText = (container.innerText || '').trim();
-                        const sentences = fullText.split(SENTENCE_SPLIT_REGEX)
-                            .map(s => s.trim())
-                            .filter(s => s.length >= 6 && !/^[\[【]\d{4}[\]】]/.test(s));
-
-                        let bestSentence = null;
-                        let bestScore = -1;
-
-                        sentences.forEach(sent => {
-                            // 全角半角归一化（兼容日文全角数字１２３）
-                            const norm = sent.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
-                            let score = 0;
-                            markers.forEach(m => {
-                                if (m && norm.includes(m)) score += 3;
-                            });
-                            mathSyms.forEach(sym => {
-                                if (sym && norm.includes(sym)) score += 2;
-                            });
-                            if (score > bestScore) {
-                                bestScore = score;
-                                bestSentence = sent;
-                            }
-                        });
-
-                        if (bestSentence && bestScore > 0) {
-                            if (highlightTextInElement(container, bestSentence)) {
-                                crossAligned++;
-                                ok = true;
-                            }
-                        } else if (sentences.length > 0) {
-                            const candidate = sentences[0];
-                            if (highlightTextInElement(container, candidate)) {
-                                crossAligned++;
-                                ok = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!ok) {
-                missed++;
+    for (const pair of cluster.pairs) {
+        const row = document.createElement('section');
+        output.append(row);
+        for (const [index, column] of columns.entries()) {
+            const paragraph = findParaElement(column.paragraphs, pair[index]);
+            if (!paragraph) return null;
+            const cell = document.createElement('article');
+            row.append(cell);
+            for (const el of paragraph.elements) {
+                const line = paragraph.elements.length > 1 && !el.matches(blockSelector)
+                    ? cell.appendChild(document.createElement('div')) : cell;
+                copyText(el, line, column.owners, paragraph);
             }
         }
     }
+    return `<!doctype html><meta charset="utf-8"><style>
+        html, body { margin: 0; background: #fff; }
+        main {
+            box-sizing: border-box;
+            width: 1260px;
+            padding: 8px 12px;
+            font: 19px/26px Arial, "Microsoft YaHei", sans-serif;
+            color: #171717;
+        }
+        section {
+            display: grid;
+            grid-template-columns: minmax(0, var(--original, 50fr)) minmax(0, var(--translation, 50fr));
+            gap: 20px;
+            align-items: start;
+        }
+        section + section { margin-top: 10px; }
+        article { overflow-wrap: anywhere; }
+        .paragraph-number { margin-inline-end: 0.25em; white-space: nowrap; }
+        .highlight { background: #ffeb3b; color: #000; }
+        sup, sub { line-height: 0; }
+    </style>${output.outerHTML}`;
+}'''
 
-    return { matched, crossAligned, missed };
+JS_BALANCE_BILINGUAL_CAPTURE = r'''() => {
+    const main = document.querySelector('main');
+    const rows = [...main.querySelectorAll('section')];
+    const original = rows.map(row => row.firstElementChild.textContent).join('');
+    const letters = original.match(/\p{L}/gu) || [];
+    const compact = original.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) || [];
+    const prefer = compact.length > letters.length / 2 ? 50 : 54;
+    function setRatio(original) {
+        main.style.setProperty('--original', original + 'fr');
+        main.style.setProperty('--translation', (100 - original) + 'fr');
+    }
+    let bestRatio = 50;
+    let bestCost = Infinity;
+    for (let ratio = prefer === 50 ? 44 : 46; ratio <= (prefer === 50 ? 56 : 66); ratio += 2) {
+        setRatio(ratio);
+        let cost = 0;
+        for (const row of rows) {
+            const [left, right] = [...row.children].map(cell => cell.offsetHeight);
+            cost += Math.max(left, right) + 0.6 * Math.abs(left - right);
+        }
+        cost += Math.abs(ratio - prefer);
+        if (cost < bestCost) {
+            bestCost = cost;
+            bestRatio = ratio;
+        }
+    }
+    setRatio(bestRatio);
+}'''
+
+JS_PARAGRAPH_CLIP = r'''({cluster, translation, measureOnly}) => {
+''' + JS_PARAGRAPH_DOM + r'''
+    const root = descriptionRoot(translation);
+    const paragraphs = paragraphCatalog(root);
+    const first = findParaElement(paragraphs, cluster.start);
+    const last = findParaElement(paragraphs, cluster.end);
+    if (!first || !last) return null;
+
+    const elStart = first.elements[0];
+    const elEnd = last.elements.at(-1);
+    if (measureOnly) {
+        return Math.ceil(elEnd.getBoundingClientRect().bottom - elStart.getBoundingClientRect().top + 90);
+    }
+    elStart.scrollIntoView({block: 'start'});
+    const contentBox = translation ? root : document.querySelector('.patent-app__content-view') || root;
+    if (!translation) contentBox.scrollTop = Math.max(0, contentBox.scrollTop - 40);
+    const rect = contentBox.getBoundingClientRect();
+    const top = Math.max(0, Math.floor(elStart.getBoundingClientRect().top - 15));
+    const bottom = Math.min(innerHeight, Math.ceil(elEnd.getBoundingClientRect().bottom + 15));
+    const left = Math.max(0, Math.ceil(rect.left));
+    const width = Math.min(innerWidth, Math.floor(rect.right)) - left;
+    return width > 0 && bottom > top ? {
+        x: left, y: top, width, height: bottom - top
+    } : null;
 }'''
 
 
@@ -554,16 +876,29 @@ class ZyHighlighter:
         self.headless = headless
         self.browser_path = get_browser_executable(browser_path)
 
+    async def _goto_with_retry(self, page, url, stage, timeout=70000, max_attempts=3):
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await page.goto(url, timeout=timeout, wait_until='domcontentloaded')
+            except PlaywrightError as exc:
+                transient = isinstance(exc, PlaywrightTimeoutError) or re.search(
+                    r'\b(?:ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|Timeout)\b',
+                    str(exc), re.I
+                )
+                if not transient or attempt == max_attempts:
+                    raise
+                delay = 2 ** (attempt - 1)
+                print(f"{stage}导航第 {attempt} 次失败，{delay} 秒后重试: {exc}")
+                await asyncio.sleep(delay)
+
     async def process_patent(self, patent_data, output_dir):
         """处理单篇文献高亮截图与附图抓取。"""
         pn = patent_data.get('pn', '未知公开号')
         lang_hint = patent_data.get('lang_hint', 'UNKNOWN')
-        is_chinese = (lang_hint == 'zh' or pn.startswith('CN'))
+        is_chinese = lang_hint == 'zh' or pn.startswith('CN')
         share_url = patent_data.get('share_url', '')
-        target_paras = patent_data.get('target_paras', [])
-        para_groups = patent_data.get('para_groups', {})
         target_figs = patent_data.get('target_figs', [])
-
+        requests = self._paragraph_requests(patent_data)
         result = {
             'ref_index': patent_data.get('ref_index'),
             'pn': pn,
@@ -575,30 +910,19 @@ class ZyHighlighter:
             'screenshots_orig': [],
             'screenshots_trans': [],
             'figures': [],
-            'error': None
+            'error': None,
+            'paragraph_skips': []
         }
-
-        all_highlights = patent_data.get('all_highlights', [])
-        has_undeduced = patent_data.get('has_undeduced_paras') or (not target_paras and len(all_highlights) > 0)
-
         if not share_url:
             result['error'] = '缺少智慧芽分享链接 (share_url)'
             return result
-
-        if not target_paras and not has_undeduced:
+        if not requests and not target_figs:
             result['error'] = '报告中无对应段落引证且无下划线文本'
             return result
 
         os.makedirs(output_dir, exist_ok=True)
-
-        # 收集所有的下划线引文及附图标记，备用于机翻高亮匹配与柔性吸附
-        all_underlines = []
-        for p_no, items in para_groups.items():
-            for item in items:
-                all_underlines.append(item)
-        if not all_underlines and all_highlights:
-            all_underlines = all_highlights
-
+        entry_url = share_url.replace('/patent-view/desc', '/patent-view/abst', 1)
+        errors = []
         async with async_playwright() as p:
             launch_args = {
                 'headless': self.headless,
@@ -608,382 +932,354 @@ class ZyHighlighter:
                 launch_args['executable_path'] = self.browser_path
 
             browser = await p.chromium.launch(**launch_args)
-            # 关键：开启 2x Retina 超清物理渲染！
-            context = await browser.new_context(
-                viewport={'width': VIEWPORT_WIDTH, 'height': 1200},
-                device_scale_factor=2,
-                is_mobile=False
-            )
-            page = await context.new_page()
-
             try:
-                # ----------------------------------------------------
-                # 1. 访问摘要页 (/patent-view/abst) 提取申请人与发明名称
-                # ----------------------------------------------------
-                print(f"[{pn}] 打开摘要页: {share_url[:60]}...")
-                entry_url = share_url
-                if '/patent-view/desc' in entry_url:
-                    entry_url = entry_url.replace('/patent-view/desc', '/patent-view/abst')
+                context = await browser.new_context(
+                    viewport={'width': VIEWPORT_WIDTH, 'height': 1200},
+                    device_scale_factor=2,
+                    is_mobile=False
+                )
+                page = await context.new_page()
+                try:
+                    await self._goto_with_retry(page, entry_url, f'[{pn}] 摘要页')
+                    await page.wait_for_selector('.patent-app__title-context, .patent-title, h1', timeout=10000)
+                    await self._read_summary(page, result)
+                except Exception as exc:
+                    errors.append(f'摘要页失败: {exc}')
+                    print(f"[{pn}] {errors[-1]}")
 
-                await page.goto(entry_url, timeout=70000, wait_until='domcontentloaded')
-                await page.wait_for_timeout(4000)
-
-                applicant = await page.evaluate(JS_EXTRACT_APPLICANT)
-                result['applicant'] = applicant or '未知申请人'
-                print(f"[{pn}] 提取申请人: {result['applicant']}")
-
-                doc_title = await page.title()
-                title_match = re.search(r'\b[A-Z0-9]+\s+([^-\n\r]+?)\s*-\s*专利详情页', doc_title)
-                if title_match:
-                    result['title'] = title_match.group(1).strip()
-                else:
-                    title_el = await page.evaluate(r'''() => {
-                        const el = document.querySelector('.patent-app__title-context, .patent-title, h1');
-                        return el ? el.innerText.trim() : '';
-                    }''')
-                    result['title'] = title_el or '未知专利名称'
-                print(f"[{pn}] 提取专利名称: {result['title']}")
-
-                # ----------------------------------------------------
-                # 2. 切换至说明书页并根据模式执行处理
-                # ----------------------------------------------------
-                print(f"[{pn}] 切换至说明书页...")
-                desc_url = entry_url.replace('/patent-view/abst', '/patent-view/desc')
-                await page.goto(desc_url, timeout=60000, wait_until='domcontentloaded')
-                await page.wait_for_timeout(3000)
-
-                # 若为无段号/按页栏行引证的外文文献，首先启动机翻逆向定段引擎推导智慧芽段号
-                if has_undeduced and not is_chinese:
-                    print(f"[{pn}] 检测到报告未标明标准段号（或使用传统页栏行/纯下划线引用），启动【机翻逆向定段引擎】...")
+                if requests:
                     try:
-                        await page.click('.lang-switcher')
-                        await page.wait_for_timeout(500)
-                        await page.click('.pendo-track__function-bar__translate-CN')
-                        await page.wait_for_timeout(4500)
+                        desc_url = entry_url.replace('/patent-view/abst', '/patent-view/desc', 1)
+                        await self._goto_with_retry(page, desc_url, f'[{pn}] 说明书页')
+                        await page.wait_for_timeout(3000)
+                        await self._process_description(page, requests, is_chinese, pn, output_dir, result)
+                    except Exception as exc:
+                        errors.append(f'说明书页失败: {exc}')
+                        print(f"[{pn}] {errors[-1]}")
 
-                        deduce_res = await page.evaluate(JS_DEDUCE_PARAS_FROM_TRANSLATION, all_highlights)
-                        deduced_paras = deduce_res.get('target_paras', [])
-                        if deduced_paras:
-                            target_paras = deduced_paras
-                            for p_no, items in deduce_res.get('para_groups', {}).items():
-                                if p_no not in para_groups:
-                                    para_groups[p_no] = items
-                                else:
-                                    para_groups[p_no].extend(items)
-                            print(f"[{pn}] 逆向定段成功！成功推导出智慧芽段号: {target_paras}")
-                        else:
-                            print(f"[{pn}] 逆向定段未匹配到高分段落，采用默认前置段号兜底")
-                            target_paras = ['0001', '0002']
-                    except Exception as e_deduce:
-                        print(f"[{pn}] 逆向定段遇到异常: {e_deduce}")
-                        if not target_paras:
-                            target_paras = ['0001', '0002']
-
-                # 切换并锁定公布原文单栏排版
-                await page.evaluate(JS_FORCE_LAYOUT_AND_ORIGINAL)
-                await page.wait_for_timeout(1000)
-
-                hl_stats = await page.evaluate(JS_UNIVERSAL_HIGHLIGHT, {
-                    'paraGroups': para_groups,
-                    'isChinesePatent': is_chinese,
-                    'highlightBg': HIGHLIGHT_BG
-                })
-                print(f"[{pn}] 原文高亮完成: 命中 {hl_stats.get('matched', 0)} 处, 跨语种对齐 {hl_stats.get('crossAligned', 0)} 处, 未命中 {hl_stats.get('missed', 0)} 处")
-
-                # ----------------------------------------------------
-                # 3. 智能计算覆盖所有评述段落的截图簇（目标段前后各合并）
-                # ----------------------------------------------------
-                clusters = self._compute_clusters(target_paras)
-                print(f"[{pn}] 计算得到截图簇: {len(clusters)} 个区间 -> {clusters}")
-
-                # 截取公布原文长图（对外文加 _原文 后缀，中文加 _截图 后缀）
-                orig_suffix = "_截图" if is_chinese else "_原文"
-                screenshots_orig = await self._capture_and_crop(page, clusters, pn, output_dir, suffix=orig_suffix)
-                result['screenshots_orig'] = screenshots_orig
-
-                # ----------------------------------------------------
-                # 3.5 对于外文专利，执行第二阶段【智慧芽中文机翻高亮截图】
-                # ----------------------------------------------------
-                screenshots_trans = []
-                if not is_chinese:
-                    try:
-                        print(f"[{pn}] 切换至智慧芽中文机翻模式并注入译文高亮...")
-                        await page.click('.lang-switcher')
-                        await page.wait_for_timeout(500)
-                        await page.click('.pendo-track__function-bar__translate-CN')
-                        await page.wait_for_timeout(4500)
-
-                        # 全宽渲染机翻容器，隐藏原文及多余横幅
-                        await page.evaluate(r'''() => {
-                            const orig = document.querySelector('.orgin_desc');
-                            const trans = document.querySelector('.translation-block');
-                            if (orig) orig.style.display = 'none';
-                            if (trans) {
-                                trans.style.width = '100%';
-                                trans.style.maxWidth = '100%';
-                                trans.style.flex = '1';
-                                trans.style.padding = '0 10px';
-                            }
-                            const header = document.querySelector('.patsnap-biz-header');
-                            if (header) header.style.display = 'none';
-                            const subNav = document.querySelector('.patent-view-sub-nav');
-                            if (subNav) subNav.style.display = 'none';
-                        }''')
-                        await page.wait_for_timeout(1000)
-
-                        trans_hl_res = await page.evaluate(JS_TRANSLATION_HIGHLIGHT, all_underlines)
-                        print(f"[{pn}] 机翻高亮完成: 匹配 {trans_hl_res.get('count', 0)} 处文本")
-
-                        screenshots_trans = await self._capture_and_crop_translation(page, clusters, pn, output_dir, suffix="_机翻")
-                        result['screenshots_trans'] = screenshots_trans
-                    except Exception as e_trans:
-                        print(f"[{pn}] 抓取机翻遇到异常: {e_trans}")
-
-                result['screenshots'] = screenshots_orig + screenshots_trans
-
-                # ----------------------------------------------------
-                # 4. 抓取引述附图（若涉及图号）
-                # ----------------------------------------------------
                 if target_figs:
-                    print(f"[{pn}] 切换至附图页抓取涉及图纸: {target_figs}...")
-                    img_url = entry_url.replace('/patent-view/abst', '/patent-view/image')
-                    figures = await self._capture_figures(page, img_url, target_figs, pn, output_dir)
-                    result['figures'] = figures
-
-                result['success'] = len(screenshots_orig) > 0
-
-            except Exception as e:
-                print(f"[{pn}] 执行异常: {e}")
-                result['error'] = str(e)
+                    try:
+                        img_url = entry_url.replace('/patent-view/abst', '/patent-view/image', 1)
+                        result['figures'] = await self._capture_figures(page, img_url, target_figs, pn, output_dir)
+                    except Exception as exc:
+                        errors.append(f'附图页失败: {exc}')
+                        print(f"[{pn}] {errors[-1]}")
             finally:
                 await browser.close()
 
+        if is_chinese:
+            result['screenshots'] = result['screenshots_orig']
+        result['success'] = bool(result['screenshots'] or result['figures'])
+        result['error'] = '；'.join(errors) or (None if result['success'] else '未获得可用截图或附图')
         return result
 
-    def _compute_clusters(self, target_paras):
-        """计算截取区间：确保每一个目标段都被完整覆盖，重叠自动合并，密集分簇。"""
-        int_paras = []
-        for p in target_paras:
+    @staticmethod
+    async def _read_summary(page, result):
+        try:
+            await page.wait_for_function(JS_SUMMARY_READY, timeout=10000)
+        except PlaywrightTimeoutError:
+            pass
+        result.update(await page.evaluate(JS_READ_SUMMARY))
+        if not result['title'] or not result['applicant']:
+            missing = [label for key, label in [('title', '标题'), ('applicant', '申请人')] if not result[key]]
+            raise ValueError(f"摘要页缺少{'、'.join(missing)}")
+        print(f"[{result['pn']}] 提取专利名称: {result['title']}，申请人: {result['applicant']}")
+
+    @staticmethod
+    def _paragraph_requests(patent_data):
+        requests = []
+        quoted = set()
+        groups = patent_data.get('para_groups', {})
+        if not any(groups.values()):
+            groups = {}
+            for item in patent_data.get('all_highlights', []):
+                number = item.get('para_no') if isinstance(item, dict) else None
+                groups.setdefault(number, []).append(item)
+        for number, items in groups.items():
+            key = str(number).zfill(4) if str(number).isdigit() else None
+            for item in items:
+                requests.append({'number': key, 'item': item})
+                quoted.add(key)
+        for number in patent_data.get('target_paras', []):
+            key = str(number).zfill(4)
+            if key not in quoted:
+                requests.append({'number': key, 'item': None})
+        return requests
+
+    @staticmethod
+    def _paragraph_keys(view, peer=None):
+        if not peer:
+            return [match['key'] if match else None for match in view['matches']]
+        own = view['paragraphs']
+        other = peer['paragraphs']
+        own_keys = {p['key'] for p in own}
+        other_indices = {p['key']: i for i, p in enumerate(other)}
+        # DOM 索引仅在双语段落序列一致、已知段号不冲突时互通。
+        index_aligned = bool(own) and len(own) == len(other) and all(
+            not (a['number'] and b['number']) or a['number'] == b['number']
+            for a, b in zip(own, other)
+        ) and all(
+            p['number'] not in other_indices or other_indices[p['number']] == i
+            for i, p in enumerate(own) if p['number']
+        )
+        keys = []
+        for match, alternate in zip(view['matches'], peer['matches']):
+            key = match['key'] if match else None
+            if alternate and (not match or alternate['score'] > match['score']):
+                alt_key = alternate['key']
+                if alt_key in own_keys and not alt_key.startswith('dom:'):
+                    key = alt_key
+                elif index_aligned:
+                    key = own[other_indices[alt_key]]['key']
+            keys.append(key)
+        return keys
+
+    @staticmethod
+    def _groups_for_keys(requests, keys):
+        groups = {}
+        for request, key in zip(requests, keys):
+            if key:
+                items = groups.setdefault(key, [])
+                if request['item']:
+                    items.append(request['item'])
+        return groups
+
+    async def _process_description(self, page, requests, is_chinese, pn, output_dir, result):
+        trans = None
+        trans_keys = [None] * len(requests)
+        if is_chinese:
+            await page.evaluate(JS_FORCE_LAYOUT_AND_ORIGINAL)
+            await page.wait_for_timeout(1000)
+        else:
+            await page.click('.lang-switcher', timeout=10000)
+            await page.click('.pendo-track__function-bar__translate-CN', timeout=10000)
+            await page.wait_for_selector('.translation-block', timeout=15000)
+            await page.wait_for_function(JS_BILINGUAL_READY, timeout=15000)
+            await page.evaluate(JS_BILINGUAL_LAYOUT)
+
+        args = {'requests': requests, 'isChinese': is_chinese, 'translation': False}
+        orig = await page.evaluate(JS_RESOLVE_PARAGRAPHS, args)
+        missing = sorted({r['number'] for r in requests if r['number']} - set(orig['resolved_paras']))
+        if missing or any(not r['number'] for r in requests):
+            print(f"[{pn}] 原文未解析到真实段号 {missing} 或存在无段号引文，使用正文证据反查定段")
+
+        if not is_chinese:
+            trans = await page.evaluate(JS_RESOLVE_PARAGRAPHS, {**args, 'translation': True})
+            trans_keys = self._paragraph_keys(trans, orig)
+
+        orig_keys = self._paragraph_keys(orig, trans)
+        for i, request in enumerate(requests):
+            if orig_keys[i] and (trans is None or trans_keys[i]):
+                continue
+            number = request['number'] or '未编号'
+            view = '原文' if not orig_keys[i] else '机翻'
+            if not orig_keys[i] and trans is not None and not trans_keys[i]:
+                view = '原文及机翻'
+            reason = '正文匹配置信度不足或候选段落不唯一' if request['item'] else '缺少真实段号及可定位引文'
+            detail = {'para_no': number, 'view': view, 'reason': reason}
+            if detail not in result['paragraph_skips']:
+                result['paragraph_skips'].append(detail)
+                print(f"[{pn}] 跳过{view}段落 {number}: {reason}")
+
+        if is_chinese:
+            orig_groups = self._groups_for_keys(requests, orig_keys)
+            stats = await page.evaluate(JS_UNIVERSAL_HIGHLIGHT, {'paraGroups': orig_groups})
+            print(f"[{pn}] 原文高亮完成: {stats['count']} 处")
+            clusters = self._compute_clusters(orig['paragraphs'], orig_groups)
+            result['screenshots_orig'] = await self._capture_and_crop(page, clusters, pn, output_dir)
+            return
+
+        stats = await page.evaluate(JS_BILINGUAL_HIGHLIGHT, [
+            {'orig': left, 'trans': right, 'item': request['item']}
+            for request, left, right in zip(requests, orig_keys, trans_keys)
+        ])
+        print(f"[{pn}] 原文高亮 {stats['orig']} 处，机翻高亮 {stats['trans']} 处，按句序同步 {stats['synced']} 处")
+        clusters = self._compute_bilingual_clusters(orig['paragraphs'], trans['paragraphs'], orig_keys, trans_keys)
+        bilingual_shots = []
+        if clusters:
+            capture_page = await page.context.new_page()
             try:
-                int_paras.append(int(p))
-            except ValueError:
-                pass
-        int_paras = sorted(list(set(int_paras)))
+                bilingual_shots = await self._capture_and_crop(
+                    page, clusters, pn, output_dir, '_双语对照', capture_page=capture_page
+                )
+            finally:
+                await capture_page.close()
+        result['screenshots_orig'] = bilingual_shots
+        result['screenshots_trans'] = []
+        result['screenshots'] = bilingual_shots
 
-        if not int_paras:
-            return [{'start': 1, 'end': 5}]
-
-        # 对每个目标段，向前取 1~2 段，向后取 1~2 段
-        raw_intervals = []
-        for p in int_paras:
-            s = max(1, p - 1)
-            e = p + 1
-            raw_intervals.append({'start': s, 'end': e})
-
-        merged = []
-        curr = raw_intervals[0].copy()
-        for next_iv in raw_intervals[1:]:
-            # 如果区间重叠或紧邻（间隔 <= 2 段），且合并后跨度不超过 12 段，则合并
-            if next_iv['start'] <= curr['end'] + 2 and (next_iv['end'] - curr['start']) <= 12:
-                curr['end'] = max(curr['end'], next_iv['end'])
+    @staticmethod
+    def _compute_clusters(paragraphs, target_keys):
+        """按实际 DOM 顺序向前后各扩展一段并合并相邻截图区间。"""
+        intervals = []
+        for i, paragraph in enumerate(paragraphs):
+            if paragraph['key'] not in target_keys:
+                continue
+            start, end = max(0, i - 1), min(len(paragraphs) - 1, i + 1)
+            if intervals and start <= intervals[-1][1] + 2 and end - intervals[-1][0] <= 12:
+                intervals[-1][1] = max(intervals[-1][1], end)
             else:
-                merged.append(curr)
-                curr = next_iv.copy()
-        merged.append(curr)
+                intervals.append([start, end])
+        return [{'start': paragraphs[a]['key'], 'end': paragraphs[b]['key']} for a, b in intervals]
 
-        return merged
+    @staticmethod
+    def _compute_bilingual_clusters(orig, trans, orig_keys, trans_keys):
+        """为每个引用段落对保留兼容的相邻段落，合并时只收录入选段落。"""
+        left_indices = {p['key']: i for i, p in enumerate(orig)}
+        right_indices = {p['key']: i for i, p in enumerate(trans)}
+        pairs = sorted({(left_indices[left], right_indices[right])
+                        for left, right in zip(orig_keys, trans_keys)
+                        if left in left_indices and right in right_indices})
+        cited_left, cited_right = map(set, zip(*pairs)) if pairs else (set(), set())
+        targets = set(pairs)
+        runs = []
+        for left, right in pairs:
+            window = [(left, right)]
+            for step in (-1, 1):
+                a, b = left + step, right + step
+                if (0 <= a < len(orig) and 0 <= b < len(trans)
+                        and orig[a]['number'] == trans[b]['number']
+                        and ((a, b) in targets or (a not in cited_left and b not in cited_right))):
+                    window.append((a, b))
+            window.sort()
+            if runs:
+                last_left, last_right = runs[-1][-1][-1]
+                start_left, start_right = window[0]
+                if (start_left - last_left == start_right - last_right
+                        and start_left <= last_left + 3):
+                    runs[-1].append(window)
+                    continue
+            runs.append([window])
 
-    async def _capture_and_crop(self, page, clusters, pn, output_dir, suffix="_截图"):
-        """利用 scrollIntoView 定位，精准剔除左侧灰色侧边栏，截取纯白正文卡片。"""
-        screenshots = []
-
-        for idx, cluster in enumerate(clusters):
-            start_no = str(cluster['start']).zfill(4)
-            end_no = str(cluster['end']).zfill(4)
-            out_filename = f"{pn}_段{start_no}-{end_no}{suffix}.png"
-            out_path = os.path.join(output_dir, out_filename)
-
-            clip = await page.evaluate(r'''(c) => {
-                function findParaElement(num) {
-                    const pInt = parseInt(num, 10);
-                    const pStr = String(pInt).padStart(4, '0');
-                    const b = Array.from(document.querySelectorAll('b.d_n')).find(x => {
-                        return x.innerText.trim() === `[${pStr}]` || x.innerText.trim() === `【${pStr}】`;
-                    });
-                    if (b && b.parentElement) return b.parentElement;
-
-                    const pads = ['[' + pStr + ']', '【' + pStr + '】'];
-                    const container = document.querySelector('.patent-app__content-view') || document.body;
-                    const els = Array.from(container.querySelectorAll('*')).filter(el => {
-                        const txt = el.innerText || '';
-                        return pads.some(p => txt.includes(p));
-                    });
-                    return els.length > 0 ? els[els.length - 1] : null;
-                }
-
-                let elStart = findParaElement(c.start);
-                if (!elStart) {
-                    for (let s = c.start + 1; s <= c.end; s++) {
-                        elStart = findParaElement(s);
-                        if (elStart) break;
-                    }
-                }
-
-                let elEnd = findParaElement(c.end);
-                if (!elEnd) {
-                    for (let e = c.end - 1; e >= c.start; e--) {
-                        elEnd = findParaElement(e);
-                        if (elEnd) break;
-                    }
-                }
-                // 关键：若 elEnd 仅为段号短标签（如日文专利），延伸至该段正文最后一个兄弟节点
-                if (elEnd && elEnd.nextElementSibling && elEnd.innerText.trim().length <= 10) {
-                    let sib = elEnd.nextElementSibling;
-                    while (sib && !/^[\[【]\d{4}[\]】]/.test(sib.innerText.trim())) {
-                        elEnd = sib;
-                        sib = sib.nextElementSibling;
-                    }
-                }
-
-                if (elStart) {
-                    elStart.scrollIntoView({ block: 'start' });
-                    const sc = document.querySelector('.patent-app__content-view') || window;
-                    if (sc.scrollTop !== undefined) {
-                        sc.scrollTop = Math.max(0, sc.scrollTop - 40);
-                    }
-                }
-
-                const rStart = elStart ? elStart.getBoundingClientRect() : { top: 100 };
-                const rEnd = elEnd ? elEnd.getBoundingClientRect() : { bottom: 800 };
-
-                const top = Math.max(0, Math.round(rStart.top - 15));
-                const bottom = Math.round(rEnd.bottom + 15);
-                const height = Math.max(250, bottom - top);
-
-                const contentBox = document.querySelector('.patent-app__content-view') || document.querySelector('.desc-render');
-                let left = 144;
-                let width = 1256;
-                if (contentBox) {
-                    const cRect = contentBox.getBoundingClientRect();
-                    left = Math.round(cRect.left);
-                    width = Math.round(cRect.width);
-                }
-
-                return {
-                    x: left,
-                    y: top,
-                    width: width,
-                    height: Math.min(2400, height)
-                };
-            }''', cluster)
-
-            await page.screenshot(path=out_path, clip=clip, timeout=30000)
-            img = Image.open(out_path)
-            has_yellow = self._verify_yellow_pixels(img)
-
-            print(f"[{pn}] 原文说明书截图成功: {out_filename} (尺寸: {img.size}, 黄色高亮: {'PASS' if has_yellow else '未检出/无划线段'})")
-            screenshots.append({
-                'path': out_path,
-                'filename': out_filename,
-                'start_para': start_no,
-                'end_para': end_no,
-                'verified': has_yellow,
-                'type': 'orig'
+        groups = []
+        for run in runs:
+            start = 0
+            while start < len(run):
+                end = start + 1
+                disjoint = start
+                while end < len(run):
+                    if run[end - 1][-1][0] < run[end][0][0]:
+                        disjoint = end
+                    if run[end][-1][0] - run[start][0][0] >= 12:
+                        break
+                    end += 1
+                # 优先在不重叠处切分，避免同一段落出现在两张截图。
+                if end < len(run) and disjoint > start:
+                    end = disjoint
+                groups.append(sorted({pair for window in run[start:end] for pair in window}))
+                start = end
+        clusters = []
+        for group in groups:
+            keys = [(orig[left]['key'], trans[right]['key']) for left, right in group]
+            clusters.append({
+                'start': keys[0][0], 'end': keys[-1][0],
+                'trans': {'start': keys[0][1], 'end': keys[-1][1]},
+                'pairs': keys,
             })
+        return clusters
 
-        return screenshots
-
-    async def _capture_and_crop_translation(self, page, clusters, pn, output_dir, suffix="_机翻"):
-        """针对智慧芽中文机翻容器 (.translation-block) 定位并截取高亮长图。"""
+    async def _capture_and_crop(self, page, clusters, pn, output_dir, suffix="_截图", capture_page=None):
         screenshots = []
-
-        for idx, cluster in enumerate(clusters):
-            start_no = str(cluster['start']).zfill(4)
-            end_no = str(cluster['end']).zfill(4)
-            out_filename = f"{pn}_段{start_no}-{end_no}{suffix}.png"
-            out_path = os.path.join(output_dir, out_filename)
-
-            clip = await page.evaluate(r'''(c) => {
-                const trans = document.querySelector('.translation-block');
-                if (!trans) return null;
-
-                function findParaElement(num) {
-                    const pInt = parseInt(num, 10);
-                    const pStr = String(pInt).padStart(4, '0');
-                    const b = Array.from(trans.querySelectorAll('b.d_n')).find(x => {
-                        return x.innerText.trim() === `[${pStr}]` || x.innerText.trim() === `【${pStr}】`;
-                    });
-                    if (b) {
-                        return b.closest('div[p]') || b.parentElement;
-                    }
-                    return null;
-                }
-
-                let elStart = findParaElement(c.start);
-                if (!elStart) {
-                    for (let s = c.start + 1; s <= c.end; s++) {
-                        elStart = findParaElement(s);
-                        if (elStart) break;
-                    }
-                }
-
-                let elEnd = findParaElement(c.end);
-                if (!elEnd) {
-                    for (let e = c.end - 1; e >= c.start; e--) {
-                        elEnd = findParaElement(e);
-                        if (elEnd) break;
-                    }
-                }
-
-                if (elEnd) {
-                    let curr = elEnd;
-                    while (curr && curr.nextElementSibling) {
-                        const next = curr.nextElementSibling;
-                        if (next.querySelector('b.d_n') || (next.tagName === 'B' && next.classList.contains('d_n'))) break;
-                        curr = next;
-                    }
-                    elEnd = curr;
-                }
-
-                if (elStart) elStart.scrollIntoView({ block: 'start' });
-
-                const rStart = elStart ? elStart.getBoundingClientRect() : { top: 100 };
-                const rEnd = elEnd ? elEnd.getBoundingClientRect() : { bottom: 800 };
-                const top = Math.max(0, Math.round(rStart.top - 15));
-                const bottom = Math.round(rEnd.bottom + 15);
-                const height = Math.max(250, bottom - top);
-
-                const tRect = trans.getBoundingClientRect();
-                return {
-                    x: Math.round(tRect.left),
-                    y: top,
-                    width: Math.round(tRect.width),
-                    height: Math.min(2400, height)
-                };
-            }''', cluster)
-
-            if clip:
-                await page.screenshot(path=out_path, clip=clip, timeout=30000)
-                img = Image.open(out_path)
-                has_yellow = self._verify_yellow_pixels(img)
-
-                print(f"[{pn}] 机翻说明书截图成功: {out_filename} (尺寸: {img.size}, 黄色高亮: {'PASS' if has_yellow else '未检出/无划线段'})")
-                screenshots.append({
-                    'path': out_path,
-                    'filename': out_filename,
-                    'start_para': start_no,
-                    'end_para': end_no,
-                    'verified': has_yellow,
-                    'type': 'trans'
-                })
-
+        used_names = set()
+        for cluster in clusters:
+            start_no, end_no = (key.replace('dom:', 'DOM') for key in (cluster['start'], cluster['end']))
+            bilingual = capture_page is not None
+            stem = f"{pn}_段{start_no}-{end_no}"
+            filename = f"{stem}{suffix}.png"
+            if bilingual and filename in used_names:
+                trans_start, trans_end = (cluster['trans'][edge].replace('dom:', 'DOM') for edge in ('start', 'end'))
+                filename = f"{stem}_译段{trans_start}-{trans_end}{suffix}.png"
+            used_names.add(filename)
+            path = os.path.join(output_dir, filename)
+            viewport = page.viewport_size
+            resized = False
+            try:
+                if bilingual:
+                    markup = await page.evaluate(JS_BILINGUAL_CAPTURE, cluster)
+                    if not markup:
+                        print(f"[{pn}] 跳过 {filename}: 双语段落对无法定位")
+                        continue
+                    await capture_page.set_content(markup)
+                    await capture_page.evaluate(JS_BALANCE_BILINGUAL_CAPTURE)
+                    screenshot = capture_page.locator('main').screenshot
+                    screenshot_args = {}
+                else:
+                    args = {'cluster': cluster, 'translation': False}
+                    height = await page.evaluate(JS_PARAGRAPH_CLIP, {**args, 'measureOnly': True})
+                    if viewport and height and height > viewport['height']:
+                        await page.set_viewport_size({**viewport, 'height': height})
+                        resized = True
+                    clip = await page.evaluate(JS_PARAGRAPH_CLIP, args) if height else None
+                    if not clip:
+                        print(f"[{pn}] 跳过 {filename}: 截图端点无法定位或没有可见区域")
+                        continue
+                    screenshot = page.screenshot
+                    screenshot_args = {'clip': clip}
+                try:
+                    await screenshot(path=path, **screenshot_args, animations='disabled', timeout=45000)
+                except PlaywrightTimeoutError:
+                    await page.wait_for_timeout(1500)
+                    await screenshot(path=path, **screenshot_args, animations='disabled', timeout=45000)
+                part_paths = self._split_tall_image(path, max_height=2400)
+                for part_path in part_paths:
+                    part_name = os.path.basename(part_path)
+                    with Image.open(part_path) as img:
+                        has_yellow = self._verify_yellow_pixels(img)
+                        print(f"[{pn}] 说明书截图成功: {part_name} (尺寸: {img.size}, 黄色高亮: {'PASS' if has_yellow else '未检出/无划线段'})")
+                    screenshots.append({
+                        'path': part_path, 'filename': part_name, 'start_para': start_no, 'end_para': end_no,
+                        'verified': has_yellow, 'type': 'orig'
+                    })
+            except Exception as exc:
+                print(f"[{pn}] 跳过 {filename}: 截图失败: {exc}")
+            finally:
+                if resized:
+                    await page.set_viewport_size(viewport)
         return screenshots
+
+    @staticmethod
+    def _split_tall_image(path, max_height=2400):
+        """若长图高度超过阈值，沿文字行间纯白空白行切分为多张接续图片，防止 Word 插入后缩成蚂蚁字。"""
+        with Image.open(path) as img:
+            w, h = img.size
+            if h <= max_height:
+                return [path]
+            ink = img.convert('L').point([255] * 250 + [0] * 6)
+            cuts = [0]
+            while h - cuts[-1] > max_height:
+                top = cuts[-1]
+                remaining = h - top
+                pages = (remaining + max_height - 1) // max_height
+                ideal = top + remaining // pages
+                first = max(top + 1, ideal - max_height // 8)
+                last = min(top + max_height, ideal + max_height // 8)
+                best_row = ideal
+                least_ink = w + 1
+                for row in sorted(range(first, last + 1), key=lambda y: abs(y - ideal)):
+                    count = ink.crop((0, row, w, row + 1)).histogram()[255]
+                    if count < least_ink:
+                        best_row, least_ink = row, count
+                    if not count:
+                        break
+                cuts.append(best_row)
+            cuts.append(h)
+
+            base, ext = os.path.splitext(path)
+            out_paths = []
+            for idx in range(len(cuts) - 1):
+                top, bottom = cuts[idx], cuts[idx + 1]
+                part_path = f"{base}_p{idx + 1}{ext}"
+                img.crop((0, top, w, bottom)).save(part_path)
+                out_paths.append(part_path)
+        if out_paths and os.path.exists(path):
+            os.remove(path)
+        return out_paths or [path]
 
     async def _capture_figures(self, page, img_url, target_figs, pn, output_dir):
         """在智慧芽附图专区定位并截取引述的图纸。"""
         figures = []
+        await self._goto_with_retry(page, img_url, f'[{pn}] 附图页')
         try:
-            await page.goto(img_url, timeout=60000, wait_until='domcontentloaded')
             await page.wait_for_timeout(3500)
 
             # 点击“大”图模式
@@ -1011,28 +1307,19 @@ class ZyHighlighter:
             }''')
 
             # 匹配目标图纸卡片
+            labeled_cards = [(c['image_index'], extract_figure_labels(c['text'])) for c in cards_info]
             captured_indices = set()
             for fig_label in target_figs:
                 # 提取数字（如 1a -> 1, 8 -> 8）
-                m_num = re.search(r'\d+', fig_label)
+                normalized = unicodedata.normalize('NFKC', fig_label).lower()
+                m_num = re.match(r'\d+', normalized)
                 if not m_num:
                     continue
-                num_str = m_num.group(0)
-
-                matched_idx = None
-                for c in cards_info:
-                    # 匹配规则 1: 文本中包含 Figure 1, Fig. 1, 图1 等
-                    if re.search(r'(?:Figure|Fig\.?|FIG\.?|图|図|Abb\.?)\s*' + re.escape(fig_label), c['text'], re.I) or \
-                       re.search(r'(?:Figure|Fig\.?|FIG\.?|图|図|Abb\.?)\s*' + re.escape(num_str) + r'\b', c['text'], re.I):
-                        matched_idx = c['image_index']
-                        break
-                    # 匹配规则 2: 美欧专利图号通常直接对应 Sheet 编号（如 Fig 1 对应 Sheet 1）
-                    if c['image_index'] == num_str:
-                        matched_idx = c['image_index']
-
-                # 兜底直接用数字
-                if not matched_idx:
-                    matched_idx = num_str
+                num_str = ''.join(str(unicodedata.decimal(char)) for char in m_num[0])
+                label = num_str + normalized[m_num.end():]
+                matched_idx = next((index for index, labels in labeled_cards if label in labels), None)
+                if matched_idx is None:
+                    matched_idx = next((index for index, labels in labeled_cards if num_str in labels), num_str)
 
                 if matched_idx not in captured_indices:
                     captured_indices.add(matched_idx)
