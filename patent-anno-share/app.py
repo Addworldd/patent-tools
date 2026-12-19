@@ -314,8 +314,8 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
     data_path = os.path.join(inter_dir, f"{pn}_data.json")
     export_as_data_json(patent_data, data_path)
 
-    # 5. 生成单文件 HTML (按实际语种动态命名，不再统一叫中英对照)
-    html_path = os.path.join(output_dir, f"{pn}_{lang_suffix}_[本机版].html")
+    # 5. 生成统一单文件 HTML（按实际语种动态命名，取消本机版/可迁移版双轨后缀）
+    html_path = os.path.join(output_dir, f"{pn}_{lang_suffix}.html")
     tpl_path = os.path.join(BASE_DIR, "templates", "page_local.html")
     if not os.path.exists(tpl_path):
         raise FileNotFoundError(f"找不到 HTML 模板: {tpl_path}")
@@ -395,26 +395,25 @@ def run_single_pipeline_worker(url, api_key=None, out_dir=None, with_figures=Tru
         STATE.add_log(f"[!] 处理异常: {e}")
 
 
-def run_batch_pipeline_worker(tasks, api_key=None, out_dir=None, with_figures=True, target_lang=None, extra_prompt=None):
-    """批量后台任务执行器"""
+def run_batch_pipeline_worker(tasks, api_key=None, out_dir=None, with_figures=True, target_lang=None, extra_prompt=None, max_workers=3):
+    """批量后台任务执行器（支持多篇并发，默认同时处理 3 篇）"""
+    import concurrent.futures
     try:
         STATE.reset_batch(tasks)
         total = len(tasks)
+        workers = max(1, min(int(max_workers or 3), total))
         STATE.add_log(f"============================================================")
-        STATE.add_log(f"[*] 开始批量执行流水线，待处理总数: {total} 件 (目标语言: {target_lang or '中文'})")
+        STATE.add_log(f"[*] 开始批量并发流水线：共 {total} 件，并发数 {workers}，目标语言：{target_lang or '中文'}")
         STATE.add_log(f"============================================================")
 
-        for i, item in enumerate(tasks):
+        def _process_one(i, item):
             url = item.get("url", "").strip()
             pn_hint = item.get("pn", f"#{i+1}")
             if not url:
                 STATE.update_batch_task(i, "failed", error="URL 为空")
-                continue
-
-            STATE.batch_current_idx = i
+                return
             STATE.update_batch_task(i, "running")
-            STATE.add_log(f"\n---> [{i+1}/{total}] 正在提取: {pn_hint}...")
-
+            STATE.add_log(f"\n---> [{i+1}/{total}] 启动处理: {pn_hint}...")
             try:
                 res = process_single_patent(
                     url,
@@ -431,6 +430,10 @@ def run_batch_pipeline_worker(tasks, api_key=None, out_dir=None, with_figures=Tr
             except Exception as e:
                 STATE.update_batch_task(i, "failed", error=str(e))
                 STATE.add_log(f"[!] [{i+1}/{total}] {pn_hint} 处理失败: {e}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_process_one, i, item) for i, item in enumerate(tasks)]
+            concurrent.futures.wait(futs)
 
         STATE.complete()
         STATE.add_log(f"\n============================================================")

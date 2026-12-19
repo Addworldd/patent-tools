@@ -458,8 +458,14 @@ body.is-monolingual .p .zh::before {
 .split-container {
   flex: 1; display: flex; width: 100%; height: 100%; overflow: hidden;
 }
+.split-col-wrap {
+  position: relative; height: 100%; display: flex; min-width: 220px; overflow: hidden;
+}
 .split-col {
-  height: 100%; overflow-y: auto; padding: 12px 16px 80px; min-width: 220px;
+  flex: 1; height: 100%; overflow-y: auto; padding: 12px 16px 80px; min-width: 200px;
+}
+.split-marker-track {
+  position: absolute; right: 2px; top: 0; bottom: 0; width: 10px; pointer-events: none; z-index: 25;
 }
 .split-col-header {
   position: sticky; top: -12px; z-index: 10; background: #f1f5f9;
@@ -558,7 +564,7 @@ mark.mine{background:var(--mine); border-bottom-color:var(--mineb)}
   <div>
     <div style="display:flex;align-items:center;gap:8px">
       <h1>__TITLE__</h1>
-      <span class="mode-badge local" id="modeBadge" title="当前为本机存储模式，批注保存在本电脑浏览器中。换电脑前请点击「🚀 导出可迁移版」">📍 本机版</span>
+      <span class="mode-badge local" id="modeBadge" title="批注直接保存在本文件内，按 Ctrl+S 或点「保存」即可原地覆盖，发送此文件即可分享全部批注">📄 单文件</span>
     </div>
     <div class="sub">__SUBTITLE__</div>
   </div>
@@ -566,7 +572,7 @@ mark.mine{background:var(--mine); border-bottom-color:var(--mineb)}
     当前共 <b id="cItemCount">0</b> 条 · 高亮 <b id="cMark">0</b> · 有备注 <b id="cNote">0</b>
   </div>
   <button id="btnAuthor" title="修改批注人">批注人：<span id="authorName">未设置</span></button>
-  <button id="btnExportHtml" title="生成一个自带当前所有批注的独立HTML文件，复制到新电脑或发给他人双击直接看，免导入" style="background:#0284c7;color:#fff;border-color:#0284c7;font-weight:600">🚀 导出可迁移版</button>
+  <button id="btnExportHtml" title="将当前全部批注直接保存到本 HTML 文件内（支持 Ctrl+S 原地覆盖）" style="background:#0284c7;color:#fff;border-color:#0284c7;font-weight:600">💾 保存 (Ctrl+S)</button>
   <button id="btnExport" title="导出批注 JSON">导出批注</button>
   <button id="btnImport" title="导入他人批注">导入批注</button>
   <button id="btnMd" title="导出 Markdown 表格">导出 MD</button>
@@ -726,11 +732,17 @@ if (DATA.share_url && /^https?:\/\//i.test(DATA.share_url)) {
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const SIDE = {en:'原文', zh:'译文'};
-const LS_KEY = 'anno.v1.' + DOC_ID;
+const FILE_FP = (() => {
+  try {
+    return decodeURIComponent(window.location.pathname || '').replace(/[^a-zA-Z0-9_\u4e00-\u9fff]/g, '_').slice(-64);
+  } catch (e) { return 'default'; }
+})();
+const LS_KEY = 'anno.draft.' + DOC_ID + '.' + FILE_FP;
 const S = { 
   marks: [], 
   sel: null, 
   editKey: null, 
+  fileHandle: null,
   curTab: 'claims', 
   curFigIdx: 0,
   cardRotates: {},
@@ -1127,65 +1139,86 @@ function updateTabUI() {
   });
 }
 
-/* ---------- 本地批注存储 ---------- */
+/* ---------- 单文件权威存储与草稿保护 ---------- */
 function loadAll(){
-  // 防污染权威加载机制：可迁移版以文件内嵌的固化批注为唯一真理
+  // 单一真源：始终以本 HTML 文件内嵌的批注为准，绝不跨文件串台
   const inlinedMarks = Array.isArray(window.__PRELOADED_MARKS__) ? window.__PRELOADED_MARKS__ : [];
-  
-  // 检查本地是否存在本文件的修改缓存
-  let localMarks = [];
+  S.marks = JSON.parse(JSON.stringify(inlinedMarks));
+
+  // 检查当前同一路径下是否存在未保存的临时草稿
   try{
     const raw = localStorage.getItem(LS_KEY);
     if(raw){
       const o = JSON.parse(raw);
-      if(Array.isArray(o.marks)) localMarks = o.marks;
+      if(Array.isArray(o.marks) && JSON.stringify(o.marks) !== JSON.stringify(inlinedMarks)){
+        if(confirm(`检测到上次编辑有未保存到文件的临时草稿（${o.marks.length} 条批注），是否恢复？\n点“取消”则以当前文件内容为准。`)){
+          S.marks = JSON.parse(JSON.stringify(o.marks));
+        } else {
+          localStorage.removeItem(LS_KEY);
+        }
+      }
     }
-  }catch(e){ console.warn('读取本地批注失败', e); }
+  }catch(e){}
 
-  // 如果本地缓存的批注集合与内嵌批注的 Key 严重不匹配（说明存在不同版本/旧段号污染），直接以文件内嵌为准并清洗本地缓存
-  const inlinedKeySet = new Set(inlinedMarks.map(m => m.key));
-  const hasInvalidLocal = localMarks.some(m => !inlinedKeySet.has(m.key));
-  
-  if(hasInvalidLocal || localMarks.length === 0){
-    // 纯净模式：完全使用文件内嵌批注
-    S.marks = JSON.parse(JSON.stringify(inlinedMarks));
-    try{ localStorage.setItem(LS_KEY, JSON.stringify({ v:1, docId:DOC_ID, savedAt:new Date().toISOString(), marks:S.marks })); }catch(e){}
-  } else {
-    // 只有当本地修改是针对当前新 Key 的编辑时才采纳
-    S.marks = JSON.parse(JSON.stringify(localMarks));
+  // 兼容旧版：若文件本身无批注且无新版草稿，自动探测旧版 localStorage 键 (anno.v1.<DOC_ID>)
+  if (S.marks.length === 0) {
+    try {
+      const legacyRaw = localStorage.getItem('anno.v1.' + DOC_ID);
+      if (legacyRaw) {
+        const legacyObj = JSON.parse(legacyRaw);
+        if (Array.isArray(legacyObj.marks) && legacyObj.marks.length > 0) {
+          if (confirm(`检测到旧版浏览器缓存中有 ${legacyObj.marks.length} 条批注，是否恢复到当前文件？\n恢复后请按 Ctrl+S 保存进本文件。`)) {
+            S.marks = JSON.parse(JSON.stringify(legacyObj.marks));
+            saveAll();
+          }
+        }
+      }
+    } catch (e) {}
   }
 
   checkDirtyState();
 }
 function saveAll(){
   try{
-    localStorage.setItem(LS_KEY, JSON.stringify({
-      v: 1, docId: DOC_ID, savedAt: new Date().toISOString(),
-      marks: S.marks,
-    }));
+    const inlined = window.__PRELOADED_MARKS__ || [];
+    if(JSON.stringify(S.marks) === JSON.stringify(inlined)){
+      localStorage.removeItem(LS_KEY);
+    } else {
+      localStorage.setItem(LS_KEY, JSON.stringify({
+        v: 2, docId: DOC_ID, savedAt: new Date().toISOString(),
+        marks: S.marks,
+      }));
+    }
     checkDirtyState();
     return true;
   }catch(e){
-    toast('保存失败：浏览器存储不可用', 5000, true);
+    toast('临时草稿写入失败，请及时按 Ctrl+S 保存到文件', 4000, true);
     return false;
   }
 }
 function checkDirtyState(){
   const btn = document.getElementById('btnExportHtml');
-  if(!btn) return;
+  const badge = document.getElementById('modeBadge');
   const inlined = window.__PRELOADED_MARKS__ || [];
   const cur = S.marks || [];
   const isDirty = JSON.stringify(cur) !== JSON.stringify(inlined);
-  if(isDirty && cur.length > 0){
-    btn.style.background = '#059669'; // 翠绿醒目高亮
+  if(badge){
+    badge.textContent = isDirty ? '● 未保存' : '📄 单文件';
+    badge.style.background = isDirty ? '#fef3c7' : '';
+    badge.style.color = isDirty ? '#92400e' : '';
+    badge.style.borderColor = isDirty ? '#fcd34d' : '';
+  }
+  if(!btn) return;
+  if(isDirty){
+    btn.style.background = '#059669';
     btn.style.borderColor = '#059669';
-    btn.textContent = `🚀 导出最新可迁移版 (${cur.length}条批注)`;
-    btn.title = `有新批注未固化到文件，点击将当前 ${cur.length} 条批注保存为可迁移独立 HTML 带走`;
+    btn.textContent = `💾 保存修改 (${cur.length}条 · Ctrl+S)`;
+    btn.title = '当前有未保存到文件的批注改动，点击或按 Ctrl+S 直接写回本文件';
   } else {
     btn.style.background = '#0284c7';
     btn.style.borderColor = '#0284c7';
-    btn.textContent = `🚀 导出可迁移版`;
-    btn.title = '生成一个自带当前所有批注的独立可迁移HTML文件，复制到新电脑或发给他人双击直接看，免导入';
+    btn.textContent = `💾 保存 (Ctrl+S)`;
+    btn.title = S.fileHandle ? '已绑定当前文件，按 Ctrl+S 可直接静默覆盖保存' : '将全部批注保存到本 HTML 文件内（首次保存需选定当前文件授权一次）';
   }
 }
 function getAuthor(){
@@ -1512,8 +1545,16 @@ function buildItemBox(it) {
   return box;
 }
 
+let _splitMouseMove = null, _splitMouseUp = null;
 function paintSplit() {
   const main = document.getElementById('main');
+  // 重建前保存左右两栏的滚动位置，防止加高亮/编辑备注/删除高亮后跳回开头
+  const oldCols = main.querySelectorAll('.split-col');
+  const prevLeftScroll = oldCols.length >= 1 ? oldCols[0].scrollTop : 0;
+  const prevRightScroll = oldCols.length >= 2 ? oldCols[1].scrollTop : 0;
+  if (_splitMouseMove) window.removeEventListener('mousemove', _splitMouseMove);
+  if (_splitMouseUp) window.removeEventListener('mouseup', _splitMouseUp);
+
   main.innerHTML = '';
   const allItems = DATA.items || [];
   const claimItems = allItems.filter(it => it.group === '权利要求书' || String(it.no).startsWith('权') || /^\d{1,3}$/.test(String(it.no).trim()));
@@ -1525,26 +1566,40 @@ function paintSplit() {
   const wrap = document.createElement('div');
   wrap.className = 'split-container';
 
+  const leftWrap = document.createElement('div');
+  leftWrap.className = 'split-col-wrap';
+  leftWrap.style.width = ratio + '%';
+  leftWrap.style.flexShrink = '0';
+
   const leftCol = document.createElement('div');
   leftCol.className = 'split-col';
-  leftCol.style.width = ratio + '%';
-  leftCol.style.flexShrink = '0';
   leftCol.innerHTML = '<div class="split-col-header"><span>权利要求书 (' + claimItems.length + ')</span><span style="font-weight:400;color:#64748b;font-size:7.8pt">左栏独立滚动</span></div>';
   claimItems.forEach(it => leftCol.appendChild(buildItemBox(it)));
+  const leftTrack = document.createElement('div');
+  leftTrack.className = 'split-marker-track';
+  leftWrap.appendChild(leftCol);
+  leftWrap.appendChild(leftTrack);
 
   const midSplitter = document.createElement('div');
   midSplitter.className = 'text-splitter';
   midSplitter.title = '按住左右拖动调整权要 / 说明书栏宽';
 
+  const rightWrap = document.createElement('div');
+  rightWrap.className = 'split-col-wrap';
+  rightWrap.style.flex = '1';
+
   const rightCol = document.createElement('div');
   rightCol.className = 'split-col';
-  rightCol.style.flex = '1';
   rightCol.innerHTML = '<div class="split-col-header"><span>说明书全文 (' + descItems.length + ')</span><span style="font-weight:400;color:#64748b;font-size:7.8pt">右栏独立滚动</span></div>';
   descItems.forEach(it => rightCol.appendChild(buildItemBox(it)));
+  const rightTrack = document.createElement('div');
+  rightTrack.className = 'split-marker-track';
+  rightWrap.appendChild(rightCol);
+  rightWrap.appendChild(rightTrack);
 
-  wrap.appendChild(leftCol);
+  wrap.appendChild(leftWrap);
   wrap.appendChild(midSplitter);
-  wrap.appendChild(rightCol);
+  wrap.appendChild(rightWrap);
   main.appendChild(wrap);
 
   // 拖动调节栏宽逻辑
@@ -1561,7 +1616,7 @@ function paintSplit() {
     const rect = wrap.getBoundingClientRect();
     const pct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
     const clamped = Math.min(75, Math.max(20, pct));
-    leftCol.style.width = clamped + '%';
+    leftWrap.style.width = clamped + '%';
     localStorage.setItem('anno.splitRatio', clamped.toFixed(1));
   };
   const onUp = () => {
@@ -1571,8 +1626,18 @@ function paintSplit() {
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
   };
-  window.addEventListener('mousemove', onMove);
-  window.addEventListener('mouseup', onUp);
+  _splitMouseMove = onMove;
+  _splitMouseUp = onUp;
+  window.addEventListener('mousemove', _splitMouseMove);
+  window.addEventListener('mouseup', _splitMouseUp);
+
+  // 立即恢复左右两栏滚动位置
+  leftCol.scrollTop = prevLeftScroll;
+  rightCol.scrollTop = prevRightScroll;
+  requestAnimationFrame(() => {
+    leftCol.scrollTop = prevLeftScroll;
+    rightCol.scrollTop = prevRightScroll;
+  });
 
   document.getElementById('cItemCount').textContent = allItems.length;
   document.getElementById('cMark').textContent = S.marks.length;
@@ -1634,14 +1699,43 @@ const hlNextBtn = document.getElementById('hlNextBtn');
 const hlCurIdxEl = document.getElementById('hlCurrentIdx');
 const hlTotalCountEl = document.getElementById('hlTotalCount');
 
+function _renderMarkersInContainer(container, track, globalMarks) {
+  if (!container || !track) return;
+  track.innerHTML = '';
+  const marks = Array.from(container.querySelectorAll('mark'));
+  if (!marks.length) return;
+  const scrollH = container.scrollHeight;
+  const paneRect = container.getBoundingClientRect();
+  const paneScrollTop = container.scrollTop;
+  marks.forEach((mark) => {
+    const mRect = mark.getBoundingClientRect();
+    const markTop = (mRect.top - paneRect.top) + paneScrollTop;
+    const ratio = Math.max(0, Math.min(1, markTop / (scrollH || 1)));
+    const key = mark.dataset.key || '';
+    const mData = S.marks.find(x => x.key === key);
+    const hasNote = Boolean(mData && mData.note && mData.note.trim());
+    const marker = document.createElement('div');
+    marker.className = 'scroll-marker ' + (hasNote ? 'noted' : 'plain');
+    marker.style.top = `calc(${(ratio * 100).toFixed(2)}% - 2px)`;
+    const textSnippet = (mark.textContent || '').trim().slice(0, 30);
+    const notePreview = hasNote ? ` [备注: ${mData.note.slice(0, 25)}]` : '';
+    const globalIdx = globalMarks.indexOf(mark);
+    marker.title = `#${globalIdx + 1} (${hasNote ? '带备注' : '普通高亮'}): "${textSnippet}"${notePreview}`;
+    marker.onclick = (e) => {
+      e.stopPropagation();
+      scrollToMark(globalIdx >= 0 ? globalIdx : 0);
+    };
+    track.appendChild(marker);
+  });
+}
+
 function updateScrollMarkers() {
-  if (!markerTrack || !contentPane) return;
-  markerTrack.innerHTML = '';
-  
-  // 获取当前可视区中的所有高亮 mark
+  if (!contentPane) return;
+
+  const isSplit = S.curTab === 'split';
   const marks = Array.from(contentPane.querySelectorAll('mark'));
   S.visibleMarks = marks;
-  
+
   const count = marks.length;
   if (hlNav) hlNav.style.display = count > 0 ? 'inline-flex' : 'none';
   if (hlTotalCountEl) hlTotalCountEl.textContent = count;
@@ -1657,37 +1751,17 @@ function updateScrollMarkers() {
     }
   }
 
-  if (count === 0) return;
+  if (isSplit) {
+    if (markerTrack) markerTrack.innerHTML = '';
+    const wraps = contentPane.querySelectorAll('.split-col-wrap');
+    wraps.forEach(w => {
+      _renderMarkersInContainer(w.querySelector('.split-col'), w.querySelector('.split-marker-track'), marks);
+    });
+    return;
+  }
 
-  const scrollH = contentPane.scrollHeight;
-  const paneRect = contentPane.getBoundingClientRect();
-  const paneScrollTop = contentPane.scrollTop;
-
-  marks.forEach((mark, idx) => {
-    const mRect = mark.getBoundingClientRect();
-    const markTop = (mRect.top - paneRect.top) + paneScrollTop;
-    const ratio = Math.max(0, Math.min(1, markTop / (scrollH || 1)));
-    const percent = (ratio * 100).toFixed(2);
-
-    const key = mark.dataset.key || '';
-    const mData = S.marks.find(x => x.key === key);
-    const hasNote = Boolean(mData && mData.note && mData.note.trim());
-
-    const marker = document.createElement('div');
-    marker.className = 'scroll-marker ' + (hasNote ? 'noted' : 'plain');
-    marker.style.top = `calc(${percent}% - 2px)`;
-
-    const textSnippet = (mark.textContent || '').trim().slice(0, 30);
-    const notePreview = hasNote ? ` [备注: ${mData.note.slice(0, 25)}]` : '';
-    marker.title = `#${idx + 1} (${hasNote ? '带备注' : '普通高亮'}): "${textSnippet}"${notePreview}`;
-
-    marker.onclick = (e) => {
-      e.stopPropagation();
-      scrollToMark(idx);
-    };
-
-    markerTrack.appendChild(marker);
-  });
+  if (!markerTrack) return;
+  _renderMarkersInContainer(contentPane, markerTrack, marks);
 }
 
 function scrollToMark(idx) {
@@ -1923,32 +1997,149 @@ async function saveBlobWithPicker(blob, defaultName, typeDesc, mimeType, ext) {
   return true;
 }
 
+function getCurrentFileName() {
+  try {
+    const p = decodeURIComponent(window.location.pathname || '');
+    const name = p.split(/[\\/]/).pop();
+    if (name && name.toLowerCase().endsWith('.html')) return name;
+  } catch (e) {}
+  return `${DOC_ID}_${DATA.lang_suffix || '批注'}.html`;
+}
+
+function buildSelfContainedHtml() {
+  let html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+  const marksJson = JSON.stringify(S.marks);
+  if (html.includes('window.__PRELOADED_MARKS__')) {
+    html = html.replace(/window\.__PRELOADED_MARKS__\s*=\s*\[[\s\S]*?\];/, 'window.__PRELOADED_MARKS__ = ' + marksJson + ';');
+  } else {
+    html = html.replace('<script>', '<script>\nwindow.__PRELOADED_MARKS__ = ' + marksJson + ';');
+  }
+  return html;
+}
+
+// IndexedDB 持久化记住 FileSystemFileHandle，避免每次重启浏览器都重选路径
+const HANDLE_DB_NAME = 'patent_anno_handles_v1';
+function _openHandleDb() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('no indexedDB'));
+    const req = indexedDB.open(HANDLE_DB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore('handles'); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbSaveHandle(handle) {
+  try {
+    const db = await _openHandleDb();
+    await new Promise((res, rej) => {
+      const tx = db.transaction('handles', 'readwrite');
+      tx.objectStore('handles').put(handle, LS_KEY);
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  } catch (e) {}
+}
+async function idbLoadHandle() {
+  try {
+    const db = await _openHandleDb();
+    return await new Promise((res, rej) => {
+      const tx = db.transaction('handles', 'readonly');
+      const req = tx.objectStore('handles').get(LS_KEY);
+      req.onsuccess = () => res(req.result || null);
+      req.onerror = () => rej(req.error);
+    });
+  } catch (e) { return null; }
+}
+
+async function saveSingleHtmlInPlace() {
+  const html = buildSelfContainedHtml();
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const defaultName = getCurrentFileName();
+
+  // 1. 优先复用内存或 IndexedDB 中记住的当前文件句柄（不弹路径选择框）
+  if (!S.fileHandle) {
+    S.fileHandle = await idbLoadHandle();
+  }
+  if (S.fileHandle) {
+    try {
+      if (typeof S.fileHandle.queryPermission === 'function') {
+        let perm = await S.fileHandle.queryPermission({ mode: 'readwrite' });
+        if (perm !== 'granted' && typeof S.fileHandle.requestPermission === 'function') {
+          perm = await S.fileHandle.requestPermission({ mode: 'readwrite' });
+        }
+        if (perm !== 'granted') throw new Error('permission denied');
+      }
+      const writable = await S.fileHandle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      window.__PRELOADED_MARKS__ = JSON.parse(JSON.stringify(S.marks));
+      try { localStorage.removeItem(LS_KEY); } catch (e) {}
+      checkDirtyState();
+      toast(`已直接保存到本文件（共 ${S.marks.length} 条批注）`, 2600);
+      return true;
+    } catch (err) {
+      S.fileHandle = null;
+    }
+  }
+
+  // 2. 首次保存：通过原生选择器绑定当前文件并永久记忆句柄
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({
+        id: 'patent_anno_single_file',
+        suggestedName: defaultName,
+        types: [{ description: 'HTML 单文件', accept: { 'text/html': ['.html'] } }]
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      S.fileHandle = handle;
+      await idbSaveHandle(handle);
+      window.__PRELOADED_MARKS__ = JSON.parse(JSON.stringify(S.marks));
+      try { localStorage.removeItem(LS_KEY); } catch (e) {}
+      checkDirtyState();
+      toast(`已绑定并保存至「${handle.name}」，后续按 Ctrl+S 直接覆盖不弹路径`, 3600);
+      return true;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return false;
+      console.warn('showSaveFilePicker 失败，回退下载', err);
+    }
+  }
+
+  // 3. 非 Chromium 浏览器回退普通下载
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = defaultName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  window.__PRELOADED_MARKS__ = JSON.parse(JSON.stringify(S.marks));
+  try { localStorage.removeItem(LS_KEY); } catch (e) {}
+  checkDirtyState();
+  toast(`已保存文件（共 ${S.marks.length} 条批注）`, 3000);
+  return true;
+}
+
 const btnExportHtml = document.getElementById('btnExportHtml');
 if (btnExportHtml) {
-  btnExportHtml.onclick = async () => {
-    if (S.marks.length === 0) {
-      if (!confirm('当前尚未添加任何高亮批注，确定要导出可迁移版吗？')) return;
-    }
-    let html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
-    const marksJson = JSON.stringify(S.marks);
-    if (html.includes('window.__PRELOADED_MARKS__')) {
-      html = html.replace(/window\.__PRELOADED_MARKS__\s*=\s*\[[\s\S]*?\];/, 'window.__PRELOADED_MARKS__ = ' + marksJson + ';');
-    } else {
-      html = html.replace('<script>', '<script>\nwindow.__PRELOADED_MARKS__ = ' + marksJson + ';');
-    }
-    // 固化导出时，将 HTML 内部的状态徽标无缝切换为 [🚀 可迁移版]
-    html = html.replace(/<span class="mode-badge local"[^>]*>[\s\S]*?<\/span>/, 
-      '<span class="mode-badge portable" id="modeBadge" title="当前为可迁移完整版，已自带固化所有批注，可在任何电脑上离线双击查看！">🚀 可迁移版</span>');
-
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    const ok = await saveBlobWithPicker(blob, DOC_ID + '_中英对照_[可迁移版].html', 'HTML 文件', 'text/html', '.html');
-    if (ok) {
-      window.__PRELOADED_MARKS__ = JSON.parse(JSON.stringify(S.marks));
-      checkDirtyState();
-      toast(`已生成自带批注的独立【可迁移版】HTML（包含 ${S.marks.length} 处高亮）！`, 4000);
-    }
-  };
+  btnExportHtml.onclick = () => saveSingleHtmlInPlace();
 }
+
+// 绑定 Ctrl+S / Cmd+S 直接原地保存
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    saveSingleHtmlInPlace();
+  }
+});
+
+// 未保存关闭提醒
+window.addEventListener('beforeunload', e => {
+  const inlined = window.__PRELOADED_MARKS__ || [];
+  if (JSON.stringify(S.marks || []) !== JSON.stringify(inlined)) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
 
 document.getElementById('btnExport').onclick = async () => {
   const o = {

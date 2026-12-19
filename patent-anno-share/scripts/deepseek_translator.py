@@ -35,10 +35,10 @@ CONFIG_FILE = os.path.join(os.path.dirname(SCRIPT_DIR), "config.json")
 DEFAULT_CONFIG = {
     "api_key": "",
     "base_url": "https://api.deepseek.com",
-    "model": "deepseek-chat",
-    "temperature": 0.2,
+    "model": "deepseek-flash",
+    "temperature": 0.45,
     "concurrency": 5,
-    "batch_size": 5,
+    "batch_size": 35,
     "target_lang": "中文",
     "extra_prompt": ""
 }
@@ -79,29 +79,12 @@ def get_system_prompt(target_lang: str = "中文", extra_prompt: Optional[str] =
     tl = (target_lang or "中文").strip()
     extra_rule = ""
     if extra_prompt and extra_prompt.strip():
-        extra_rule = f"""
-6. 用户定制特定词语与特别翻译指令（最高优先级，全篇强制严格遵守）：
-{extra_prompt.strip()}
-"""
-    return f"""你是一位拥有20年经验的资深专利代理师与国家专利审查员。
-你的任务是将外文专利（权利要求书或说明书段落）翻译为严谨、专业、符合官方专利法及审查标准的目标语言：【{tl}】。
-
-【严格翻译准则】：
-1. 目标语言要求：
-   - 目标语言必须严格为：【{tl}】。所有权利要求和说明书正文必须准确翻译为【{tl}】。
-2. 权利要求规范：
-   - 必须保留原本项号（如 1. 一种... / 1. A device... 等）；
-   - 权利要求必须保持为一个完整的单句（仅句末使用句号/终结标点，内部条件使用分号或逗号）；
-   - 若目标语言为中文，"said" / "the" 准确译为"所述"；"comprising" 译为"包括"；"configured to" 译为"被配置为"或"用于"。
-3. 附图标记与术语：
-   - 附图标记数字与符号（如 100, 21a, 302, Cc, Vc 等）必须 100% 完整保留，不得增删篡改；
-   - 同一篇专利中的技术术语必须前后高度统一。
-4. 忠实原文：
-   - 严禁任何主观脑补、删减、概括或改变装配拓扑关系；
-   - 物理空间与机械连接关系必须极为严密。
-5. 输出格式要求：
-   - 必须严格返回合法 JSON 对象，格式为：{{"段号/权项号": "对应的{tl}译文", ...}}；
-   - 不要包含 markdown 代码块包裹标记，直接输出纯 JSON 字符串。{extra_rule}"""
+        extra_rule = f"\n用户指定术语与要求（最高优先级）：\n{extra_prompt.strip()}\n"
+    return f"""你是资深专利代理师，请将以下外文专利段落翻译为【{tl}】。
+要求：
+1. 达到“信、达、雅”的专利书面语水准，自然流畅如母语代理师撰写，避免生硬直译、重复同义词及指代不明的嵌套结构；
+2. 保留原本编号、项号及所有附图标记（如 100, 21a 等），全文技术术语高度统一；
+3. 忠实技术方案与装配关系，严格返回纯 JSON 对象：{{"编号": "对应的{tl}译文"}}，不要包含 markdown 代码块标记。{extra_rule}"""
 
 SYSTEM_PROMPT = get_system_prompt("中文")
 
@@ -247,10 +230,12 @@ class DeepSeekTranslator:
         if self.extra_prompt:
             extra_gloss_hint = f"\n【用户指定的优先特定术语约定（必须严格包含并服从）】：\n{self.extra_prompt}\n"
 
-        prompt = f"""请分析以下权利要求的中外对照，提取出 15-25 个最关键的技术特征、部件名称及其对应的标准【{self.target_lang}】翻译，生成全篇统一术语表。{extra_gloss_hint}
-特别注意：提取附带附图标记或核心结构名词（如 lock mechanism, tubing section, check valve 等）。
-严格返回合法 JSON 字典格式，键为原文术语，值为标准【{self.target_lang}】译名，例如：
-{{"tubing adapter": "管路转接头", "lock mechanism": "锁定机构", "non-return valve": "止回阀"}}
+        prompt = f"""请分析以下权利要求的中外对照，提取出 15-25 个最关键的技术特征、部件名称及参数术语，生成全篇统一术语表。{extra_gloss_hint}
+关键要求（术语审校纠偏）：
+- 请审校权项初译中的明显直译/机翻腔词汇，将其修正为地道、符合 CNIPA 专利审查规范的标准【{self.target_lang}】术语（例如：established distance 若初译为“建立的距离”，应纠偏为“设定距离”或“预设距离”；defining a cavity 应纠偏为“限定出腔体”）。
+- 重点提取附带附图标记或核心结构名词（如 lock mechanism, tubing section, check valve 等）。
+- 严格返回合法 JSON 字典格式，键为原文术语，值为标准【{self.target_lang}】译名，例如：
+{{"tubing adapter": "管路转接头", "lock mechanism": "锁定机构", "established distance": "设定距离"}}
 
 待提取权项文本：
 {chr(10).join(text_samples)}
@@ -406,21 +391,34 @@ def translate_patent_data_sync(patent_data: dict, api_key: Optional[str] = None,
         if en_txt:
             desc_items.append({"no": d["no"], "text": en_txt})
 
+    # 判定是否采用“整篇 1 次送翻”（充分利用 deepseek-flash 1M 大上下文，术语天然全局统一且更快更省）
+    all_items = claim_items + desc_items
+    total_chars = sum(len(x["text"]) for x in all_items)
+    use_single_pass = (len(all_items) <= 60 and total_chars <= 15000)
+
     async def _run_all(c_list, d_list):
+        if use_single_pass and c_list and d_list:
+            combined = c_list + d_list
+            print(f"[*] 常规篇幅（{len(combined)} 条 / {total_chars} 字符），启用整篇单次直翻模式（{translator.model}, temp={translator.temperature}）...")
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                merged = await translator._call_api_batch(client, combined, max_retries=2)
+            if progress_callback:
+                progress_callback(len(combined), len(combined), "全文")
+            return merged, merged
+
         trans_claims = {}
         trans_desc = {}
         glossary = {}
-        # 步骤 1：权利要求主干先行翻译（法律基准，定全篇基调）
+        # 步骤 1：超长专利分大块并发，先译权利要求定术语基调
         if c_list:
             trans_claims = await translator.translate_items(c_list, item_type="权利要求", progress_callback=progress_callback)
-            # 步骤 2：自动提炼全篇核心特征术语基准表 (Glossary)
             claims_pairs = [{"no": c["no"], "en": c["text"], "zh": trans_claims.get(c["no"], "")} for c in c_list]
             async with httpx.AsyncClient(timeout=40.0) as client:
                 glossary = await translator.extract_patent_glossary(client, claims_pairs)
             if glossary:
-                print(f"[✔] 成功建立全篇术语基准表 ({len(glossary)} 条核心特征)，已强制锚定到说明书并发翻译中！")
+                print(f"[✔] 成功建立全篇术语基准表 ({len(glossary)} 条核心特征)，已注入说明书大块并发翻译！")
 
-        # 步骤 3：说明书切片并发翻译时，将术语表全量注入每个分块，确保术语100%绝对一致
+        # 步骤 2：说明书大块并发翻译
         if d_list:
             trans_desc = await translator.translate_items(d_list, item_type="说明书段落", progress_callback=progress_callback, glossary=glossary)
         return trans_claims, trans_desc
