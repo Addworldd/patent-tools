@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>智慧芽专利中英对照可批注 HTML 生成器</title>
+<title>智慧芽专利多语对照可批注 HTML 生成器</title>
 <style>
 :root {
   --primary: #1f3864;
@@ -354,8 +354,8 @@ table.batch-table tr:hover {
 <div class="container">
   <header>
     <div class="badge">智慧芽专利提取 · DeepSeek 大模型高精翻译</div>
-    <h1>中英对照可批注 HTML 生成器</h1>
-    <div class="subtitle">输入智慧芽免登录分享链接，自动提取权利要求及说明书全文段号，内置 DeepSeek 专业专利翻译，输出离线单文件 HTML。</div>
+    <h1>专利多语对照可批注 HTML 生成器</h1>
+    <div class="subtitle">输入智慧芽免登录分享链接，自动提取完整摘要页、权利要求、说明书全文段号与附图；按实际语种动态命名，输出离线单文件 HTML。</div>
   </header>
 
   <!-- 选项卡切换 -->
@@ -379,7 +379,17 @@ table.batch-table tr:hover {
         <button class="btn btn-secondary" id="btnSaveKey" type="button">保存密钥</button>
       </div>
       <div id="testResult" style="display:none; font-size:12.5px; margin-top:6px; padding:6px 10px; border-radius:4px;"></div>
-      <div class="hint">配置 DeepSeek 后自动开启大模型专利精准翻译；若留空则优先使用系统环境变量 <code>DEEPSEEK_API_KEY</code> 或机翻。</div>
+      <div class="hint">填写 API Key 后使用 DeepSeek 翻译，留空时使用智慧芽自带翻译。</div>
+    </div>
+
+    <!-- 输出目录 -->
+    <div class="form-group">
+      <label for="outputDir">输出目录</label>
+      <div class="row">
+        <input type="text" id="outputDir" placeholder="请选择或输入文件保存路径" autocomplete="off">
+        <button class="btn btn-secondary" id="btnPickDir" type="button">选择目录</button>
+        <button class="btn btn-secondary" id="btnSaveDir" type="button">保存</button>
+      </div>
     </div>
 
     <!-- 通用配置：附图拉取 与 译文目标语言 -->
@@ -534,8 +544,52 @@ async function init() {
     if (data.extra_prompt) {
       document.getElementById('extraPrompt').value = data.extra_prompt;
     }
+    if (data.output_dir) {
+      document.getElementById('outputDir').value = data.output_dir;
+    }
   } catch (e) {}
 }
+
+document.getElementById('btnPickDir').addEventListener('click', async () => {
+  const btn = document.getElementById('btnPickDir');
+  btn.disabled = true;
+  btn.textContent = '选择中...';
+  try {
+    const resp = await fetch('/api/pick-folder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const data = await resp.json();
+    if (data.ok && data.output_dir) {
+      document.getElementById('outputDir').value = data.output_dir;
+    }
+  } catch (e) {
+    alert('打开目录选择框失败，可直接在输入框粘贴路径。');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '选择目录';
+  }
+});
+
+document.getElementById('btnSaveDir').addEventListener('click', async () => {
+  const dir = document.getElementById('outputDir').value.trim();
+  if (!dir) { alert('请先输入或选择输出目录'); return; }
+  await fetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ output_dir: dir })
+  });
+  alert('输出目录已保存：' + dir);
+});
+
+/* ---------- 心跳保活与关闭页面自动停止后台服务 ---------- */
+function sendHeartbeat() {
+  fetch('/api/heartbeat', { method: 'POST', keepalive: true }).catch(() => {});
+}
+sendHeartbeat();
+setInterval(sendHeartbeat, 3000);
+window.addEventListener('pagehide', () => {
+  if (navigator.sendBeacon) {
+    navigator.sendBeacon('/api/shutdown', '{}');
+  }
+});
 
 /* ---------- 密钥测试与保存 ---------- */
 document.getElementById('btnTestKey').addEventListener('click', async () => {
@@ -743,11 +797,19 @@ document.getElementById('btnStartBatch').addEventListener('click', () => {
 
 async function startJob(endpoint, payload) {
   const apiKey = document.getElementById('apiKey').value.trim();
+  const outputDir = document.getElementById('outputDir').value.trim();
   const withFigures = document.getElementById('withFigures').checked;
   const targetLang = document.getElementById('targetLang').value.trim() || '中文';
   const extraPrompt = document.getElementById('extraPrompt').value.trim();
 
+  if (!outputDir) {
+    alert('请先选择输出目录。');
+    document.getElementById('outputDir').focus();
+    return;
+  }
+
   payload.api_key = apiKey;
+  payload.output_dir = outputDir;
   payload.with_figures = withFigures;
   payload.target_lang = targetLang;
   payload.extra_prompt = extraPrompt;
@@ -828,7 +890,7 @@ function showResult(data) {
   card.style.display = 'block';
   if (data.mode === 'batch') {
     title.textContent = `🎉 批量生成全部完成！`;
-    info.textContent = `成功处理并导出了 ${data.batch_completed}/${data.batch_total} 件专利的独立中英对照可批注 HTML 单文件。`;
+    info.textContent = `成功处理并导出了 ${data.batch_completed}/${data.batch_total} 件专利的独立可批注 HTML 单文件。`;
     document.getElementById('btnOpenHtml').style.display = 'none';
   } else {
     title.textContent = `🎉 HTML 生成完成！`;
@@ -837,14 +899,35 @@ function showResult(data) {
   }
 }
 
-function openFile(encodedPath) {
-  fetch(`/api/open?target=${encodedPath}`);
+async function openFile(encodedPath) {
+  try {
+    const resp = await fetch(`/api/open?target=${encodedPath}`);
+    const res = await resp.json();
+    if (!res.ok) alert('打开失败: ' + (res.error || '文件不存在'));
+  } catch (e) {
+    alert('本地服务未响应，请重新双击打开程序。');
+  }
 }
-document.getElementById('btnOpenHtml').onclick = () => {
-  if (finalHtmlPath) fetch(`/api/open?target=${encodeURIComponent(finalHtmlPath)}`);
+document.getElementById('btnOpenHtml').onclick = async () => {
+  if (!finalHtmlPath) return;
+  try {
+    const resp = await fetch(`/api/open?target=${encodeURIComponent(finalHtmlPath)}`);
+    const res = await resp.json();
+    if (!res.ok) alert('打开失败: ' + (res.error || '文件不存在'));
+  } catch (e) {
+    alert('本地服务未响应，请重新双击打开程序。');
+  }
 };
-document.getElementById('btnOpenFolder').onclick = () => {
-  fetch(`/api/open-folder`);
+document.getElementById('btnOpenFolder').onclick = async () => {
+  const target = finalHtmlPath || document.getElementById('outputDir').value.trim();
+  const qs = target ? `?target=${encodeURIComponent(target)}` : '';
+  try {
+    const resp = await fetch(`/api/open-folder${qs}`);
+    const res = await resp.json();
+    if (!res.ok) alert('打开目录失败: ' + (res.error || '路径不存在'));
+  } catch (e) {
+    alert('本地服务未响应，请重新双击打开程序。');
+  }
 };
 
 init();

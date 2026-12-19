@@ -27,6 +27,9 @@ header{
   box-shadow:0 1px 3px rgba(0,0,0,.04); z-index:50;
 }
 header h1{font-size:13pt; margin:0; color:var(--brand); font-weight:700}
+header h1 a{color:inherit; text-decoration:none; display:inline-flex; align-items:center; gap:5px}
+header h1 a:hover{color:var(--accent); text-decoration:underline}
+header h1 a .ext-ico{font-size:9.5pt; color:#64748b; font-weight:400}
 header .sub{font-size:8.5pt; color:var(--muted)}
 header .stat{font-size:8.5pt; color:var(--muted); margin-left:auto}
 header .stat b{color:var(--brand2); font-family:"Times New Roman",serif}
@@ -361,6 +364,118 @@ body.is-monolingual .p .zh::before {
 .glossary-num {
   font-family: "Times New Roman", serif; font-weight: 700; color: var(--brand2); font-size: 10.5pt;
 }
+/* 摘要页与著录项卡片 */
+.abst-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+  padding: 18px 20px; margin-bottom: 14px; box-shadow: 0 1px 2px rgba(0,0,0,.03);
+}
+.abst-card h2 {
+  font-size: 11pt; color: var(--brand); margin: 0 0 12px;
+  padding-bottom: 6px; border-bottom: 1.5px solid var(--line);
+}
+.abst-grid {
+  width: 100%; border-collapse: collapse; font-size: 9pt;
+}
+.abst-grid th {
+  width: 140px; text-align: left; padding: 6px 10px; background: #f8fafc;
+  color: var(--muted); font-weight: 600; border: 1px solid var(--line); vertical-align: top;
+}
+.abst-grid td {
+  padding: 6px 10px; border: 1px solid var(--line); color: var(--ink);
+  word-break: break-word; vertical-align: top;
+}
+.abst-pill {
+  display: inline-block; padding: 1px 7px; margin: 2px 4px 2px 0;
+  border-radius: 4px; background: #eff6ff; color: var(--brand2);
+  border: 1px solid #bfdbfe; font-size: 8.2pt; font-family: "Times New Roman", monospace;
+}
+.abst-text {
+  line-height: 1.85; font-size: 9.8pt; white-space: pre-wrap; color: var(--ink);
+}
+/* 智慧芽风格专利时间轴 */
+.pt-timeline {
+  display: flex; flex-direction: column; padding: 6px 4px 2px;
+}
+.pt-tl-row {
+  display: flex; align-items: stretch; min-height: 48px;
+}
+.pt-tl-left {
+  width: 150px; flex-shrink: 0; text-align: right; padding: 2px 14px 14px 0;
+}
+.pt-tl-date {
+  font-family: "Times New Roman", Arial, sans-serif; font-size: 9.5pt; font-weight: 700; color: #1e293b; line-height: 1.35;
+}
+.pt-tl-type {
+  font-size: 8pt; color: #64748b; margin-top: 2px; line-height: 1.35;
+}
+.pt-tl-axis {
+  width: 18px; flex-shrink: 0; position: relative; display: flex; justify-content: center;
+}
+.pt-tl-axis::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 1.5px; background: #cbd5e1; transform: translateX(-50%);
+}
+.pt-tl-row:first-child .pt-tl-axis::before { top: 8px; }
+.pt-tl-row:last-child .pt-tl-axis::before { bottom: calc(100% - 10px); }
+.pt-tl-dot {
+  width: 9px; height: 9px; border-radius: 50%; background: #4d9a2a;
+  margin-top: 5px; z-index: 2; box-shadow: 0 0 0 3px #fff;
+}
+.pt-tl-right {
+  flex: 1; padding: 1px 0 14px 12px; display: flex; flex-direction: column; gap: 6px;
+}
+.pt-tl-pat {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+}
+.pt-tl-num {
+  font-family: "Times New Roman", Arial, sans-serif; font-size: 9.5pt; font-weight: 600; color: #2e7d32; line-height: 1.35;
+}
+.pt-tl-badges {
+  display: flex; flex-wrap: wrap; gap: 4px;
+}
+.pt-tl-badge {
+  font-size: 7.5pt; padding: 1px 6px; border-radius: 3px; line-height: 1.4;
+  background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0;
+}
+.pt-tl-badge.current {
+  background: #dcfce7; color: #166534; border-color: #bbf7d0; font-weight: 600;
+}
+.pt-tl-empty {
+  font-size: 8.5pt; color: #94a3b8; padding-top: 2px;
+}
+/* 分栏对照（权要 / 说明书 + 可拖拽调宽） */
+.content-wrapper.is-split .content-pane {
+  padding: 0; overflow: hidden; display: flex; flex-direction: column;
+}
+.content-wrapper.is-split .content-inner {
+  max-width: none; width: 100%; height: 100%; display: flex; flex-direction: column;
+}
+.content-wrapper.is-split .tip-bar {
+  margin: 8px 14px 6px; flex-shrink: 0;
+}
+.content-wrapper.is-split #main {
+  flex: 1; min-height: 0; display: flex; overflow: hidden;
+}
+.split-container {
+  flex: 1; display: flex; width: 100%; height: 100%; overflow: hidden;
+}
+.split-col {
+  height: 100%; overflow-y: auto; padding: 12px 16px 80px; min-width: 220px;
+}
+.split-col-header {
+  position: sticky; top: -12px; z-index: 10; background: #f1f5f9;
+  border-bottom: 1px solid var(--line); padding: 6px 10px; margin: -12px -16px 12px;
+  font-size: 9pt; font-weight: 700; color: var(--brand);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.text-splitter {
+  width: 6px; background: #e2e8f0; cursor: col-resize; flex-shrink: 0;
+  position: relative; transition: background .15s;
+}
+.text-splitter:hover, .text-splitter.dragging { background: var(--accent); }
+.text-splitter::after {
+  content: ""; position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+  width: 2px; height: 26px; background: #94a3b8; border-radius: 1px;
+}
 .jump-link {
   font-size: 8pt; padding: 2px 8px; border-radius: 4px; cursor: pointer;
   border: 1px solid #cbd5e1; background: #fff; color: var(--brand2);
@@ -461,11 +576,17 @@ mark.mine{background:var(--mine); border-bottom-color:var(--mineb)}
 
 <!-- 顶部标签切换栏 (Tabs) -->
 <div class="tab-nav">
+  <button class="tab-btn" id="tabAbst" data-tab="abst">
+    📄 摘要页
+  </button>
   <button class="tab-btn active" id="tabClaims" data-tab="claims">
     权利要求书 <span class="tab-badge" id="bClaims">0</span>
   </button>
   <button class="tab-btn" id="tabDesc" data-tab="desc">
     说明书全文 <span class="tab-badge" id="bDesc">0</span>
+  </button>
+  <button class="tab-btn" id="tabSplit" data-tab="split" title="权利要求与说明书左右分栏对照，中间分隔条可拖动调节宽度">
+    ◫ 分栏对照
   </button>
   <button class="tab-btn" id="tabAll" data-tab="all">
     全文视图 <span class="tab-badge" id="bAll">0</span>
@@ -581,6 +702,26 @@ const DOC_ID = __DOC_ID__;
 
 if (!DATA.is_foreign) {
   document.body.classList.add('is-monolingual');
+}
+
+// 若存在本次转换使用的智慧芽分享链接，将顶部标题设为可直接点击跳转核对
+if (DATA.share_url && /^https?:\/\//i.test(DATA.share_url)) {
+  const h1El = document.querySelector('header h1');
+  if (h1El && !h1El.querySelector('a')) {
+    const titleTxt = h1El.textContent || '';
+    h1El.innerHTML = '';
+    const a = document.createElement('a');
+    a.href = DATA.share_url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.title = '点击打开智慧芽原分享页面核对';
+    a.textContent = titleTxt;
+    const ico = document.createElement('span');
+    ico.className = 'ext-ico';
+    ico.textContent = '↗';
+    a.appendChild(ico);
+    h1El.appendChild(a);
+  }
 }
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1209,7 +1350,248 @@ function paintGlossary(){
   updateScrollMarkers();
 }
 
+function paintAbst() {
+  const main = document.getElementById('main');
+  main.innerHTML = '';
+  const b = DATA.biblio || {};
+
+  const joinArr = v => Array.isArray(v) ? v.filter(Boolean).join('； ') : (v || '');
+  const pillHtml = arr => {
+    const list = Array.isArray(arr) ? arr.filter(Boolean) : [];
+    if (!list.length) return '<span style="color:#94a3b8">—</span>';
+    return list.map(x => '<span class="abst-pill">' + esc(x) + '</span>').join('');
+  };
+
+  const rows = [
+    ['公开(公告)号', b.pn || DATA.docId || '—'],
+    ['原始公开号', b.original_pn || '—'],
+    ['专利名称', b.title || '—'],
+    ['专利名称（中文）', (b.title_zh && b.title_zh !== b.title) ? b.title_zh : ''],
+    ['文献语种', DATA.source_lang_label || b.source_lang_label || (DATA.is_foreign ? '外文' : '中文')],
+    ['公开(公告)日', b.pub_date || '—'],
+    ['首次公开日', b.first_pub_date || ''],
+    ['申请日', b.app_date || '—'],
+    ['申请号', b.app_no || '—'],
+    ['授权日', b.grant_date || ''],
+    ['当前申请(专利权)人', joinArr(b.current_assignees) || b.applicant || '—'],
+    ['原始申请(专利权)人', joinArr(b.original_assignees) || ''],
+    ['发明人', joinArr(b.inventors) || '—'],
+    ['代理机构', joinArr(b.agencies) || ''],
+    ['代理人', joinArr(b.agents) || ''],
+    ['审查员', joinArr(b.examiners) || ''],
+    ['专利类型 / 受理局', [b.patent_type, b.country].filter(Boolean).join(' / ') || '—'],
+    ['法律状态', b.legal_status || ''],
+    ['简单同族 ID', b.family_id || ''],
+  ].filter(r => r[1] !== '');
+
+  const prios = Array.isArray(b.priorities) ? b.priorities : [];
+  const prioHtml = prios.length
+    ? prios.map(p => '<span class="abst-pill">' + esc((p.date || '') + ' ' + (p.no || '')) + '</span>').join('')
+    : '<span style="color:#94a3b8">无 / 未记载</span>';
+
+  const card1 = document.createElement('div');
+  card1.className = 'abst-card';
+  card1.innerHTML = '<h2>📄 著录项目信息</h2><table class="abst-grid">'
+    + rows.map(r => '<tr><th>' + esc(r[0]) + '</th><td>' + esc(r[1]) + '</td></tr>').join('')
+    + '<tr><th>优先权信息</th><td>' + prioHtml + '</td></tr>'
+    + '<tr><th>IPC 分类号</th><td>' + pillHtml(b.ipc) + '</td></tr>'
+    + (Array.isArray(b.cpc) && b.cpc.length ? '<tr><th>CPC 分类号</th><td>' + pillHtml(b.cpc) + '</td></tr>' : '')
+    + (Array.isArray(b.loc) && b.loc.length ? '<tr><th>LOC 分类号</th><td>' + pillHtml(b.loc) + '</td></tr>' : '')
+    + (Array.isArray(b.fi) && b.fi.length ? '<tr><th>FI 分类号</th><td>' + pillHtml(b.fi) + '</td></tr>' : '')
+    + (Array.isArray(b.fterm) && b.fterm.length ? '<tr><th>F-Term</th><td>' + pillHtml(b.fterm) + '</td></tr>' : '')
+    + '</table>';
+  main.appendChild(card1);
+
+  if (b.abstract || b.abstract_zh) {
+    const card2 = document.createElement('div');
+    card2.className = 'abst-card';
+    let inner = '<h2>📝 摘要</h2>';
+    if (b.abstract) inner += '<div class="abst-text">' + esc(b.abstract) + '</div>';
+    if (b.abstract_zh && b.abstract_zh !== b.abstract) {
+      inner += '<div class="abst-text" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)">' + esc(b.abstract_zh) + '</div>';
+    }
+    card2.innerHTML = inner;
+    main.appendChild(card2);
+  }
+
+  const tl = Array.isArray(b.timeline) ? b.timeline : [];
+  if (tl.length) {
+    const typeLabelMap = {
+      APD: '申请日', PBD: '公开(公告)日', FIRST_PBD: '首次公开日', F_PBD: '首次公开日',
+      OPN_PBD: '公开(公告)日', ISD: '授权日', PRIORITY: '优先权',
+      PCT_PBD: 'PCT公开日', PCT_APD: 'PCT申请日',
+      NPA: '进入国家阶段', ENTER_NATIONAL: '进入国家阶段',
+      EXDT: '预估到期日', EXPIRY: '预估到期日',
+      INVD: '失效日', INVALID: '失效日', DEAD: '失效日'
+    };
+    const patTypeMap = {
+      PRIORITY: '优先权', APN: '申请号', OPN: '公开(公告)号',
+      PCT_APN: 'PCT申请', PCT_OPN: 'PCT公开', PCT_PBD: 'PCT公开',
+      F_PBD: '首次公开', ISD: '授权号'
+    };
+    const card3 = document.createElement('div');
+    card3.className = 'abst-card';
+    const tlHtml = tl.map(ev => {
+      const types = Array.from(new Set((ev.types || []).map(t => typeLabelMap[t] || t))).join('，');
+      const pats = Array.isArray(ev.patents) ? ev.patents : [];
+      const rightHtml = pats.length
+        ? pats.map(p => {
+            const num = p.pn || p.apno || '';
+            const badges = [];
+            if (p.is_current || (num && num === (b.pn || DATA.docId)) || (num && b.app_no && num === b.app_no)) {
+              badges.push('<span class="pt-tl-badge current">当前专利</span>');
+            }
+            (p.type || []).forEach(pt => {
+              badges.push('<span class="pt-tl-badge">' + esc(patTypeMap[pt] || pt) + '</span>');
+            });
+            return '<div class="pt-tl-pat">'
+              + '<div class="pt-tl-num">' + esc(num || '—') + '</div>'
+              + (badges.length ? '<div class="pt-tl-badges">' + badges.join('') + '</div>' : '')
+              + '</div>';
+          }).join('')
+        : '<div class="pt-tl-empty">—</div>';
+      return '<div class="pt-tl-row">'
+        + '<div class="pt-tl-left"><div class="pt-tl-date">' + esc(ev.date || '—') + '</div><div class="pt-tl-type">' + esc(types || '关键节点') + '</div></div>'
+        + '<div class="pt-tl-axis"><div class="pt-tl-dot"></div></div>'
+        + '<div class="pt-tl-right">' + rightHtml + '</div>'
+        + '</div>';
+    }).join('');
+    card3.innerHTML = '<h2>🕒 专利时间轴</h2><div class="pt-timeline">' + tlHtml + '</div>';
+    main.appendChild(card3);
+  }
+
+  document.getElementById('cItemCount').textContent = (DATA.items || []).length;
+  document.getElementById('cMark').textContent = S.marks.length;
+  document.getElementById('cNote').textContent = S.marks.filter(m => (m.note || '').trim()).length;
+  updateScrollMarkers();
+}
+
+function buildItemBox(it) {
+  const box = document.createElement('div');
+  box.className = 'p';
+  box.id = 'item-' + encodeURIComponent(it.no);
+  const noEl = document.createElement('div');
+  noEl.className = 'no';
+  noEl.textContent = it.no.startsWith('【') ? it.no : '【' + it.no + '】';
+  box.appendChild(noEl);
+
+  const em = marksOf(it.no, 'en'), zm = marksOf(it.no, 'zh');
+  let sidesToRender = [];
+  if (!DATA.is_foreign) {
+    const text = it.zh || it.en || '';
+    const side = it.zh ? 'zh' : 'en';
+    const mk = side === 'zh' ? zm : em;
+    sidesToRender.push([side, 'zh', text, mk]);
+  } else {
+    sidesToRender.push(['en', 'en', it.en, em]);
+    sidesToRender.push(['zh', 'zh', it.zh, zm]);
+  }
+
+  for (const [side, cls, text, mk] of sidesToRender) {
+    if (!text && side === 'en') continue;
+    const d = document.createElement('div');
+    d.className = cls;
+    d.dataset.no = it.no;
+    d.dataset.side = side;
+    d.innerHTML = htmlOf(it.no, side, text || '', mk);
+    box.appendChild(d);
+  }
+  for (const side of (!DATA.is_foreign ? [(it.zh ? 'zh' : 'en')] : ['en', 'zh'])) {
+    for (const m of (side === 'en' ? em : zm)) {
+      if (m.note && m.note.trim()) {
+        const d = document.createElement('div');
+        d.className = 'noteline';
+        const sideLabel = !DATA.is_foreign ? '批注' : SIDE[side];
+        d.innerHTML = '<b>' + sideLabel + ' · ' + m.s + '–' + m.e + '</b>：'
+                    + esc(m.note)
+                    + (m.author ? '<span class="who">— ' + esc(m.author) + '</span>' : '');
+        box.appendChild(d);
+      }
+    }
+  }
+  return box;
+}
+
+function paintSplit() {
+  const main = document.getElementById('main');
+  main.innerHTML = '';
+  const allItems = DATA.items || [];
+  const claimItems = allItems.filter(it => it.group === '权利要求书' || String(it.no).startsWith('权') || /^\d{1,3}$/.test(String(it.no).trim()));
+  const descItems = allItems.filter(it => it.group === '说明书' || /^\d{4}$/.test(String(it.no).trim()));
+
+  const savedRatio = parseFloat(localStorage.getItem('anno.splitRatio') || '42');
+  const ratio = Math.min(75, Math.max(20, isNaN(savedRatio) ? 42 : savedRatio));
+
+  const wrap = document.createElement('div');
+  wrap.className = 'split-container';
+
+  const leftCol = document.createElement('div');
+  leftCol.className = 'split-col';
+  leftCol.style.width = ratio + '%';
+  leftCol.style.flexShrink = '0';
+  leftCol.innerHTML = '<div class="split-col-header"><span>权利要求书 (' + claimItems.length + ')</span><span style="font-weight:400;color:#64748b;font-size:7.8pt">左栏独立滚动</span></div>';
+  claimItems.forEach(it => leftCol.appendChild(buildItemBox(it)));
+
+  const midSplitter = document.createElement('div');
+  midSplitter.className = 'text-splitter';
+  midSplitter.title = '按住左右拖动调整权要 / 说明书栏宽';
+
+  const rightCol = document.createElement('div');
+  rightCol.className = 'split-col';
+  rightCol.style.flex = '1';
+  rightCol.innerHTML = '<div class="split-col-header"><span>说明书全文 (' + descItems.length + ')</span><span style="font-weight:400;color:#64748b;font-size:7.8pt">右栏独立滚动</span></div>';
+  descItems.forEach(it => rightCol.appendChild(buildItemBox(it)));
+
+  wrap.appendChild(leftCol);
+  wrap.appendChild(midSplitter);
+  wrap.appendChild(rightCol);
+  main.appendChild(wrap);
+
+  // 拖动调节栏宽逻辑
+  let dragging = false;
+  midSplitter.addEventListener('mousedown', e => {
+    e.preventDefault();
+    dragging = true;
+    midSplitter.classList.add('dragging');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  });
+  const onMove = e => {
+    if (!dragging) return;
+    const rect = wrap.getBoundingClientRect();
+    const pct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+    const clamped = Math.min(75, Math.max(20, pct));
+    leftCol.style.width = clamped + '%';
+    localStorage.setItem('anno.splitRatio', clamped.toFixed(1));
+  };
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    midSplitter.classList.remove('dragging');
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+
+  document.getElementById('cItemCount').textContent = allItems.length;
+  document.getElementById('cMark').textContent = S.marks.length;
+  document.getElementById('cNote').textContent = S.marks.filter(m => (m.note || '').trim()).length;
+  updateScrollMarkers();
+}
+
 function paint(){
+  const cw = document.getElementById('contentWrapper');
+  if (cw) cw.classList.toggle('is-split', S.curTab === 'split');
+
+  if (S.curTab === 'abst') {
+    paintAbst();
+    return;
+  }
+  if (S.curTab === 'split') {
+    paintSplit();
+    return;
+  }
   if (S.curTab === 'glossary') {
     paintGlossary();
     return;
@@ -1225,61 +1607,15 @@ function paint(){
     filteredItems = filteredItems.filter(it => it.group === '说明书' || /^\d{4}$/.test(String(it.no).trim()));
   }
 
-  let g = null, nM = 0, nN = 0;
-  for(const it of filteredItems){
-    if(S.curTab === 'all' && it.group !== g){
+  let g = null;
+  for (const it of filteredItems) {
+    if (S.curTab === 'all' && it.group !== g) {
       g = it.group;
       const t = document.createElement('div');
       t.className = 'gtitle'; t.textContent = g || '正文';
       main.appendChild(t);
     }
-    const box = document.createElement('div');
-    box.className = 'p';
-    box.id = 'item-' + encodeURIComponent(it.no);
-    const noEl = document.createElement('div');
-    noEl.className = 'no';
-    noEl.textContent = it.no.startsWith('【') ? it.no : '【' + it.no + '】';
-    box.appendChild(noEl);
-
-    const em = marksOf(it.no, 'en'), zm = marksOf(it.no, 'zh');
-    let sidesToRender = [];
-    if (!DATA.is_foreign) {
-      // 纯中文模式：单栏展示，优先取非空的那个字段，绝不重复
-      const text = it.zh || it.en || '';
-      const side = it.zh ? 'zh' : 'en';
-      const mk = side === 'zh' ? zm : em;
-      sidesToRender.push([side, 'zh', text, mk]);
-    } else {
-      // 双语中英对照模式
-      sidesToRender.push(['en', 'en', it.en, em]);
-      sidesToRender.push(['zh', 'zh', it.zh, zm]);
-    }
-
-    for(const [side, cls, text, mk] of sidesToRender){
-      if(!text && side === 'en') continue;
-      const d = document.createElement('div');
-      d.className = cls;
-      d.dataset.no = it.no;
-      d.dataset.side = side;
-      d.innerHTML = htmlOf(it.no, side, text || '', mk);
-      box.appendChild(d);
-    }
-    for(const side of (!DATA.is_foreign ? [(it.zh ? 'zh' : 'en')] : ['en','zh'])){
-      for(const m of (side === 'en' ? em : zm)){
-        if(m.note && m.note.trim()){
-          const d = document.createElement('div');
-          d.className = 'noteline';
-          const sideLabel = !DATA.is_foreign ? '批注' : SIDE[side];
-          d.innerHTML = '<b>' + sideLabel + ' · ' + m.s + '–' + m.e + '</b>：'
-                      + esc(m.note)
-                      + (m.author ? '<span class="who">— ' + esc(m.author) + '</span>' : '');
-          box.appendChild(d);
-          nN++;
-        }
-      }
-    }
-    nM += em.length + zm.length;
-    main.appendChild(box);
+    main.appendChild(buildItemBox(it));
   }
 
   document.getElementById('cItemCount').textContent = filteredItems.length;

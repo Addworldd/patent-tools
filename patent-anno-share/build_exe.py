@@ -48,6 +48,7 @@ def build():
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noconsole",
         "--name", "PatentAnnoShare",
         "--onedir",
     ]
@@ -56,6 +57,10 @@ def build():
     for src, dst in datas:
         if os.path.exists(src):
             cmd.extend(["--add-data", f"{src};{dst}"])
+
+    # 排除无用大型科学计算/GUI 库，大幅减小打包体积（立减 26MB+）
+    for mod in ["numpy", "pandas", "scipy", "matplotlib", "tkinter", "PyQt5", "PyQt6", "PySide6", "IPython", "pytest"]:
+        cmd.extend(["--exclude-module", mod])
 
     # 收集 playwright 驱动
     cmd.extend(["--collect-all", "playwright"])
@@ -85,6 +90,28 @@ def build():
             print(f"[!] 同步更新中文目录时出错: {e}")
 
         exe_path = os.path.join(raw_dir, "PatentAnnoShare.exe")
+        # 打包后真机冒烟自检：启动 2.5 秒确认进程存活无导入/启动异常
+        print("[*] 正在执行打包产物真机启动冒烟测试...")
+        import time
+        smoke_proc = subprocess.Popen(
+            [exe_path, "--gui"],
+            cwd=raw_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+        time.sleep(2.5)
+        if smoke_proc.poll() is not None:
+            out_b, err_b = smoke_proc.communicate(timeout=3)
+            print(f"[❌ 致命拦截] 可执行程序启动失败 (exit={smoke_proc.returncode})!")
+            if err_b:
+                print(err_b.decode("utf-8", errors="ignore"))
+            sys.exit(1)
+        smoke_proc.terminate()
+        try:
+            smoke_proc.wait(timeout=3)
+        except Exception:
+            smoke_proc.kill()
+        print("[✔] 启动冒烟测试通过：进程正常拉起无崩溃！")
         print("\n================================================================================")
         print("                           [+] 打包成功！                                       ")
         print("================================================================================")

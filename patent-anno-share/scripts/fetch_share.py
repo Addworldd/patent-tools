@@ -996,12 +996,180 @@ def check_continuity(paras, expect=None):
     }
 
 
+def get_lang_info(lang_code, is_chinese=False):
+    """
+    根据智慧芽语种代码或原文特征，返回实际源语言名称、文件后缀与代码。
+    """
+    code = (lang_code or '').strip().upper()
+    if is_chinese or code in ('CN', 'CNT', 'CNS', 'ZH', 'ZHS', 'ZHT'):
+        return {"code": "ZH", "label": "中文", "suffix": "中文批注"}
+    mapping = {
+        "EN": ("英文", "中英对照"),
+        "JA": ("日文", "中日对照"),
+        "JP": ("日文", "中日对照"),
+        "KO": ("韩文", "中韩对照"),
+        "KR": ("韩文", "中韩对照"),
+        "DE": ("德文", "中德对照"),
+        "FR": ("法文", "中法对照"),
+        "ES": ("西班牙文", "中西对照"),
+        "RU": ("俄文", "中俄对照"),
+        "IT": ("意大利文", "中意对照"),
+        "PT": ("葡萄牙文", "中葡对照"),
+        "NL": ("荷兰文", "中荷对照"),
+        "SV": ("瑞典文", "中瑞对照"),
+    }
+    if code in mapping:
+        lbl, suf = mapping[code]
+        return {"code": code, "label": lbl, "suffix": suf}
+    return {"code": code or "UNK", "label": "外文", "suffix": "中外对照"}
+
+
+def _strip_html_tags(s):
+    if not s:
+        return ""
+    text = re.sub(r'<br\s*/?>', '\n', str(s), flags=re.IGNORECASE)
+    text = re.sub(r'</div>\s*<div[^>]*>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'<[^>]+>', '', text)
+    text = text.replace('&nbsp;', ' ').replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&').replace('&quot;', '"')
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
+def _extract_biblio_from_api(api_data):
+    """从智慧芽 /search/patent/id/ API 返回的 data 字典中提取完整官方摘要页字段。"""
+    if not isinstance(api_data, dict):
+        return {}
+
+    def as_list(val):
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if str(x).strip()]
+        if isinstance(val, str) and val.strip():
+            return [val.strip()]
+        return []
+
+    lang_default = (api_data.get('LANG_DEFAULT') or api_data.get('ABST_LANG') or '').strip().upper()
+
+    # 标题
+    title_map = api_data.get('TITLE') if isinstance(api_data.get('TITLE'), dict) else {}
+    title_zh = (title_map.get('CN') or title_map.get('CNT') or '').strip()
+    title_orig = (title_map.get(lang_default) or api_data.get('title_default') or next(iter(title_map.values()), '') or '').strip()
+
+    # 摘要
+    abst_map = api_data.get('ABST') if isinstance(api_data.get('ABST'), dict) else {}
+    clean_abst_map = {k: _strip_html_tags(v) for k, v in abst_map.items() if v}
+    abst_zh = clean_abst_map.get('CN') or clean_abst_map.get('CNT') or ''
+    abst_orig = clean_abst_map.get(lang_default) or next(iter(clean_abst_map.values()), '')
+
+    # 时间轴、优先权与首次公开日
+    priorities = []
+    first_pub_date = ''
+    timeline_events = []
+    raw_tl = api_data.get('timeline') if isinstance(api_data.get('timeline'), list) else []
+    for ev in raw_tl:
+        if not isinstance(ev, dict):
+            continue
+        ev_date = (ev.get('date') or '').strip()
+        ev_types = ev.get('type') if isinstance(ev.get('type'), list) else []
+        pats = ev.get('patent') if isinstance(ev.get('patent'), list) else []
+        timeline_events.append({
+            "date": ev_date,
+            "types": [str(t) for t in ev_types],
+            "patents": [
+                {
+                    "apno": p.get('apno', ''),
+                    "pn": p.get('pn', ''),
+                    "type": p.get('type', []),
+                    "is_current": bool(p.get('is_current', False)),
+                }
+                for p in pats if isinstance(p, dict)
+            ]
+        })
+        if 'FIRST_PBD' in ev_types and ev_date and not first_pub_date:
+            first_pub_date = ev_date
+        for p in pats:
+            if not isinstance(p, dict):
+                continue
+            p_types = p.get('type') if isinstance(p.get('type'), list) else []
+            if 'PRIORITY' in p_types:
+                apno = (p.get('apno') or '').strip()
+                if apno:
+                    priorities.append({"date": ev_date, "no": apno})
+
+    # 代理机构
+    agencies = []
+    atc = api_data.get('ATC')
+    if isinstance(atc, dict):
+        for v in atc.values():
+            if isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict) and item.get('name'):
+                        agencies.append(str(item['name']).strip())
+                    elif isinstance(item, str) and item.strip():
+                        agencies.append(item.strip())
+    elif isinstance(atc, list):
+        agencies = [str(x).strip() for x in atc if str(x).strip()]
+    agencies = list(dict.fromkeys(agencies))
+
+    agents = as_list(api_data.get('AT') or api_data.get('AT_C'))
+    original_assignees = as_list(api_data.get('ANS') or api_data.get('AN'))
+    current_assignees = as_list(api_data.get('ANCS') or api_data.get('ANC'))
+    inventors = as_list(api_data.get('INS') or api_data.get('IN'))
+    ipc_list = list(dict.fromkeys(as_list(api_data.get('IPC')) + as_list(api_data.get('IPCR'))))
+    cpc_list = as_list(api_data.get('CPC'))
+    loc_list = as_list(api_data.get('LOC'))
+    fi_list = as_list(api_data.get('FI'))
+    fterm_list = as_list(api_data.get('FTERM'))
+    examiner = as_list(api_data.get('PE'))
+
+    orig_pn_raw = api_data.get('ORIGINAL_PN')
+    orig_pn = ''
+    if isinstance(orig_pn_raw, dict):
+        orig_pn = orig_pn_raw.get('offical') or orig_pn_raw.get('official') or orig_pn_raw.get('docdb') or ''
+    elif isinstance(orig_pn_raw, str):
+        orig_pn = orig_pn_raw
+
+    return {
+        "pn": (api_data.get('PN') or '').strip(),
+        "original_pn": orig_pn,
+        "title": title_orig or title_zh,
+        "title_zh": title_zh,
+        "title_map": title_map,
+        "abstract": abst_orig or abst_zh,
+        "abstract_zh": abst_zh,
+        "abstract_map": clean_abst_map,
+        "applicant": "、".join(current_assignees or original_assignees),
+        "current_assignees": current_assignees,
+        "original_assignees": original_assignees,
+        "inventors": inventors,
+        "app_no": (api_data.get('APN') or '').strip(),
+        "app_date": (api_data.get('APD') or '').strip(),
+        "pub_date": (api_data.get('PBD') or '').strip(),
+        "first_pub_date": first_pub_date,
+        "grant_date": (api_data.get('ISD') or '').strip(),
+        "priorities": priorities,
+        "ipc": ipc_list,
+        "cpc": cpc_list,
+        "loc": loc_list,
+        "fi": fi_list,
+        "fterm": fterm_list,
+        "patent_type": (api_data.get('PATENT_TYPE') or '').strip(),
+        "country": (api_data.get('COUNTRY') or '').strip(),
+        "agencies": agencies,
+        "agents": agents,
+        "examiners": examiner,
+        "family_id": str(api_data.get('FAMILY_ID') or '').strip(),
+        "lang_default": lang_default,
+        "langs": as_list(api_data.get('LANGS')),
+        "timeline": timeline_events,
+    }
+
+
 async def fetch_patent_from_share_url(share_url, headless=True, browser_path=None, zh_json=None, trans_mode='patsnap', with_figures=True):
     """
-    通过智慧芽分享链接提取著录项、权利要求和说明书。
+    通过智慧芽分享链接提取完整摘要页著录项、权利要求、说明书和官方附图。
     zh_json: 可选自译/外部翻译字典或 JSON 文件路径 {"权1": "...", "0001": "..."}
-    trans_mode: 'patsnap' (默认，尝试抓取智慧芽机翻) | 'empty' (跳过机翻直接留空/待补，加快速度供 AI/自译填充)
-    with_figures: 是否拉取附图（路线B：下载官方附图并内嵌为 Base64 单文件）
+    trans_mode: 'patsnap' (未配置 sk 时使用智慧芽机翻) | 'empty' (已配置 sk 时严禁拉取智慧芽机翻)
+    with_figures: 是否拉取附图（下载官方附图并内嵌为 Base64 单文件）
     """
     if not share_url or 'zhihuiya.com' not in share_url:
         raise ValueError("无效的智慧芽分享链接，链接须包含 zhihuiya.com 域名。")
@@ -1016,12 +1184,13 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
 
     detected_browser = get_browser_executable(browser_path)
     print(f"[*] 使用浏览器引擎: {detected_browser or 'Playwright 内置 Chromium'}")
-    print(f"[*] 翻译模式: {'加载外部自译数据' if custom_zh_map else ('智慧芽机翻模式' if trans_mode == 'patsnap' else '纯原文骨架模式(待补)')}")
+    print(f"[*] 翻译模式: {'加载外部自译数据' if custom_zh_map else ('智慧芽机翻模式(无sk)' if trans_mode == 'patsnap' else '纯原文模式(禁用机翻，待sk/自译)')}")
     print(f"[*] 正在解析入口链接...")
 
     abst_url = normalize_share_url(share_url, 'abst')
     clms_url = normalize_share_url(share_url, 'clms')
     desc_url = normalize_share_url(share_url, 'desc')
+    img_url = normalize_share_url(share_url, 'image')
 
     result = {
         "share_url": share_url,
@@ -1030,7 +1199,10 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
         "description": [],
         "continuity": {},
         "figures": [],
-        "is_foreign": False
+        "is_foreign": False,
+        "source_lang": "",
+        "source_lang_label": "",
+        "lang_suffix": "中文批注",
     }
 
     async with async_playwright() as p:
@@ -1051,13 +1223,50 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
 
         try:
             # ------------------------------------------------------------------
-            # 1. 打开摘要页 (/patent-view/abst) 建立签名认证会话并抓取著录项
+            # 1. 打开摘要页 (/patent-view/abst) 建立签名认证会话并拦截官方全量字段 API
             # ------------------------------------------------------------------
-            print(f"[1/3] 访问摘要页建立鉴权会话: {abst_url[:80]}...")
-            await page.goto(abst_url, timeout=75000, wait_until='domcontentloaded')
-            await page.wait_for_timeout(4000)
+            print(f"[1/2] 访问摘要页建立鉴权会话并提取完整著录项: {abst_url[:80]}...")
+            abst_api_data = {}
 
-            biblio = await page.evaluate(JS_EXTRACT_BIBLIO)
+            async def on_abst_resp(resp):
+                nonlocal abst_api_data
+                if '/search/patent/id/' in resp.url and 'json' in (resp.headers.get('content-type') or ''):
+                    try:
+                        payload = await resp.json()
+                        if isinstance(payload, dict) and isinstance(payload.get('data'), dict):
+                            abst_api_data = payload['data']
+                    except Exception:
+                        pass
+
+            page.on("response", on_abst_resp)
+            await page.goto(abst_url, timeout=75000, wait_until='domcontentloaded')
+            # 等待关键 API 返回（最多 8 秒，就绪即走）
+            for _ in range(16):
+                if abst_api_data:
+                    break
+                await page.wait_for_timeout(500)
+            await page.wait_for_timeout(800)
+
+            dom_biblio = await page.evaluate(JS_EXTRACT_BIBLIO)
+            api_biblio = _extract_biblio_from_api(abst_api_data) if abst_api_data else {}
+
+            # 合并：API 权威数据优先，DOM 兜底补缺
+            biblio = dict(dom_biblio)
+            for k, v in api_biblio.items():
+                if v not in (None, '', [], {}):
+                    biblio[k] = v
+
+            # 补充抓取 DOM 上的法律状态文案（如有）
+            try:
+                legal_txt = await page.evaluate(r'''() => {
+                    const el = document.querySelector('.patent-legal-status, .legal-status, [class*="legal-status"]');
+                    return el ? (el.innerText || '').trim().replace(/\s+/g, ' ') : '';
+                }''')
+                if legal_txt:
+                    biblio['legal_status'] = legal_txt
+            except Exception:
+                pass
+
             pn = biblio.get('pn', '')
             if not pn and biblio.get('page_title'):
                 m_t = re.search(r'\b([A-Z]{2}\d{5,14}[A-Z\d]*)\b', biblio['page_title'])
@@ -1071,181 +1280,103 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
             is_chinese = pn.startswith('CN')
             result['is_foreign'] = not is_chinese
             result['biblio'] = biblio
-            print(f"    -> 公开号: {pn}")
+            print(f"    -> 公开号: {pn} | 申请日: {biblio.get('app_date') or '-'} | 公开日: {biblio.get('pub_date') or '-'}")
             print(f"    -> 专利名称: {biblio.get('title') or '（未抓取到标题）'}")
             print(f"    -> 申请人: {biblio.get('applicant') or '（未抓取到申请人）'}")
+            print(f"    -> 优先权: {len(biblio.get('priorities') or [])} 条 | 摘要长度: {len(biblio.get('abstract') or '')} 字")
 
             # ------------------------------------------------------------------
-            # 2. 访问权利要求页 (/patent-view/clms) 抓取权利要求
+            # 2. 并发抓取权利要求页 (/clms)、说明书页 (/desc)、附图页 (/image)
             # ------------------------------------------------------------------
-            print(f"[2/3] 访问权利要求页: {clms_url[:80]}...")
-            await page.goto(clms_url, timeout=60000, wait_until='domcontentloaded')
-            await page.wait_for_timeout(3500)
+            print("[2/2] 并发抓取权利要求、说明书与官方附图...")
 
-            # 提取权利要求原文
-            claims_orig = await page.evaluate(JS_EXTRACT_CLAIMS_ORIGINAL)
-            print(f"    -> 提取到权利要求原文: {len(claims_orig)} 项")
-
-            # 动态检测语言（解决 WO/TW/HK 等母语为中文但公开号非 CN 的误判问题）
-            sample_blob = "".join(c.get('text', '') for c in claims_orig[:5])
-            if not sample_blob:
-                sample_blob = biblio.get('title', '')
-            if is_chinese_text(sample_blob, thresh=0.15):
-                is_chinese = True
-                result['is_foreign'] = False
-            else:
-                is_chinese = False
-                result['is_foreign'] = True
-            print(f"    -> 文献语言性质动态判定: {'中文文献 (单轨模式)' if is_chinese else '外文文献 (双语中英对照模式)'}")
-
-            claims_trans = []
-            if not is_chinese and trans_mode == 'patsnap' and not custom_zh_map:
+            async def fetch_clms():
+                tab = await context.new_page()
                 try:
-                    print("    -> 切换至中文机翻模式提取权要译文...")
-                    # 尝试点击语言切换按钮
-                    lang_switcher = await page.query_selector('.lang-switcher, .patsnap-biz-header-dropdown')
-                    if lang_switcher:
-                        await lang_switcher.click()
-                        await page.wait_for_timeout(600)
-                        cn_btn = await page.query_selector('.pendo-track__function-bar__translate-CN, [data-lang="zh"], span:has-text("中文")')
-                        if cn_btn:
-                            await cn_btn.click()
-                            await page.wait_for_timeout(4000)
-                    claims_trans = await page.evaluate(JS_EXTRACT_CLAIMS_TRANSLATION)
-                    print(f"    -> 提取到权利要求译文: {len(claims_trans)} 项")
-                except Exception as e_clm_trans:
-                    print(f"    [!] 提取权利要求机翻遇到提示: {e_clm_trans}")
+                    await tab.goto(clms_url, timeout=60000, wait_until='domcontentloaded')
+                    try:
+                        await tab.wait_for_selector('.claims-item, .claim-text, .pt-paragraph-wording, div[p]', timeout=12000)
+                    except Exception:
+                        pass
+                    await tab.wait_for_timeout(1200)
+                    claims_orig = await tab.evaluate(JS_EXTRACT_CLAIMS_ORIGINAL)
+                    claims_trans = []
+                    # 仅在未配置 sk 且明确允许机翻模式时，才尝试抓取智慧芽机翻
+                    sample_blob = "".join(c.get('text', '') for c in claims_orig[:5]) or biblio.get('title', '')
+                    local_is_zh = is_chinese_text(sample_blob, thresh=0.15)
+                    if not local_is_zh and trans_mode == 'patsnap' and not custom_zh_map:
+                        try:
+                            lang_switcher = await tab.query_selector('.lang-switcher, .patsnap-biz-header-dropdown')
+                            if lang_switcher:
+                                await lang_switcher.click()
+                                await tab.wait_for_timeout(500)
+                                cn_btn = await tab.query_selector('.pendo-track__function-bar__translate-CN, [data-lang="zh"], span:has-text("中文")')
+                                if cn_btn:
+                                    await cn_btn.click()
+                                    await tab.wait_for_timeout(3200)
+                            claims_trans = await tab.evaluate(JS_EXTRACT_CLAIMS_TRANSLATION)
+                        except Exception as e_clm_trans:
+                            print(f"    [!] 提取权利要求机翻遇到提示: {e_clm_trans}")
+                    return claims_orig, claims_trans
+                finally:
+                    await tab.close()
 
-            # 对齐权利要求 (以原文序号为主键)
-            trans_map = {c['no']: c['text'] for c in claims_trans if isinstance(c, dict) and 'no' in c}
-            aligned_claims = []
-            for item in claims_orig:
-                c_no = item['no']
-                orig_txt = item['text']
-                # 优先级: custom_zh_map > 智慧芽机翻 > （待补）
-                c_key_variants = [f"权{c_no}", str(c_no), f"Claim {c_no}"]
-                custom_trans = next((custom_zh_map[k] for k in c_key_variants if k in custom_zh_map), None)
-                final_zh = custom_trans if custom_trans else (trans_map.get(c_no, "") if trans_mode == 'patsnap' else "")
-
-                if is_chinese:
-                    aligned_claims.append({
-                        "no": f"权{c_no}",
-                        "group": "权利要求书",
-                        "en": "",
-                        "zh": orig_txt
-                    })
-                else:
-                    aligned_claims.append({
-                        "no": f"权{c_no}",
-                        "group": "权利要求书",
-                        "en": orig_txt,
-                        "zh": final_zh or "（待补）"
-                    })
-            result['claims'] = aligned_claims
-
-            # ------------------------------------------------------------------
-            # 3. 访问说明书页 (/patent-view/desc) 抓取说明书段落及段号
-            # ------------------------------------------------------------------
-            print(f"[3/3] 访问说明书页: {desc_url[:80]}...")
-            await page.goto(desc_url, timeout=70000, wait_until='domcontentloaded')
-            await page.wait_for_timeout(4000)
-
-            # 提取说明书原文并进行段号一致性校验与自适应对齐
-            raw_orig = await page.evaluate(JS_EXTRACT_DESC_ORIGINAL)
-            desc_orig, orig_report = verify_and_heal_description(raw_orig, patent_id=result.get("biblio", {}).get("pn", ""))
-            print(f"    -> 提取到说明书原文段落: {len(desc_orig)} 段 (原始: {len(raw_orig)} 段)")
-            if orig_report.get("actions"):
-                for act in orig_report["actions"]:
-                    print(f"    [✔] 原文段号纠偏门禁: {act}")
-
-            desc_trans = []
-            if not is_chinese and trans_mode == 'patsnap' and not custom_zh_map:
+            async def fetch_desc():
+                tab = await context.new_page()
                 try:
-                    print("    -> 切换至中文机翻模式提取说明书译文...")
-                    lang_switcher = await page.query_selector('.lang-switcher, .patsnap-biz-header-dropdown')
-                    if lang_switcher:
-                        await lang_switcher.click()
-                        await page.wait_for_timeout(600)
-                        cn_btn = await page.query_selector('.pendo-track__function-bar__translate-CN, [data-lang="zh"], span:has-text("中文")')
-                        if cn_btn:
-                            await cn_btn.click()
-                            await page.wait_for_timeout(4500)
-                    raw_trans = await page.evaluate(JS_EXTRACT_DESC_TRANSLATION)
-                    desc_trans, trans_report = verify_and_heal_description(raw_trans, patent_id=result.get("biblio", {}).get("pn", ""))
-                    print(f"    -> 提取到说明书译文段落: {len(desc_trans)} 段 (原始: {len(raw_trans)} 段)")
-                    if trans_report.get("actions"):
-                        for act in trans_report["actions"]:
-                            print(f"    [✔] 译文段号纠偏门禁: {act}")
-                except Exception as e_desc_trans:
-                    print(f"    [!] 提取说明书机翻遇到提示: {e_desc_trans}")
+                    await tab.goto(desc_url, timeout=70000, wait_until='domcontentloaded')
+                    try:
+                        await tab.wait_for_selector('div[p], [data-p], .pt-paragraph-wording', timeout=15000)
+                    except Exception:
+                        pass
+                    await tab.wait_for_timeout(1500)
+                    raw_orig = await tab.evaluate(JS_EXTRACT_DESC_ORIGINAL)
+                    desc_orig, orig_report = verify_and_heal_description(raw_orig, patent_id=pn)
 
-            # 对齐说明书段落
-            desc_trans_map = {p['no']: p['text'] for p in desc_trans if isinstance(p, dict) and 'no' in p}
-            aligned_desc = []
-            seen_no = set()
-            for p in desc_orig:
-                p_no = p['no']
-                if p_no in seen_no:
-                    continue
-                seen_no.add(p_no)
-                orig_txt = p['text']
-                # 优先级: custom_zh_map > 智慧芽机翻 > （待补）
-                p_key_variants = [p_no, str(int(p_no)) if p_no.isdigit() else p_no]
-                custom_trans = next((custom_zh_map[k] for k in p_key_variants if k in custom_zh_map), None)
-                final_zh = custom_trans if custom_trans else (desc_trans_map.get(p_no, "") if trans_mode == 'patsnap' else "")
+                    sample_blob = "".join(p.get('text', '') for p in desc_orig[:3]) or biblio.get('title', '')
+                    local_is_zh = is_chinese_text(sample_blob, thresh=0.15)
+                    desc_trans = []
+                    trans_report = {}
+                    if not local_is_zh and trans_mode == 'patsnap' and not custom_zh_map:
+                        try:
+                            lang_switcher = await tab.query_selector('.lang-switcher, .patsnap-biz-header-dropdown')
+                            if lang_switcher:
+                                await lang_switcher.click()
+                                await tab.wait_for_timeout(500)
+                                cn_btn = await tab.query_selector('.pendo-track__function-bar__translate-CN, [data-lang="zh"], span:has-text("中文")')
+                                if cn_btn:
+                                    await cn_btn.click()
+                                    await tab.wait_for_timeout(3600)
+                            raw_trans = await tab.evaluate(JS_EXTRACT_DESC_TRANSLATION)
+                            desc_trans, trans_report = verify_and_heal_description(raw_trans, patent_id=pn)
+                        except Exception as e_desc_trans:
+                            print(f"    [!] 提取说明书机翻遇到提示: {e_desc_trans}")
+                    return raw_orig, desc_orig, orig_report, desc_trans, trans_report
+                finally:
+                    await tab.close()
 
-                if is_chinese:
-                    aligned_desc.append({
-                        "no": p_no,
-                        "group": "说明书",
-                        "en": "",
-                        "zh": orig_txt
-                    })
-                else:
-                    aligned_desc.append({
-                        "no": p_no,
-                        "group": "说明书",
-                        "en": orig_txt,
-                        "zh": final_zh or "（待补）"
-                    })
-            result['description'] = aligned_desc
-
-            # 连续性检查
-            cont = orig_report
-            result['continuity'] = cont
-            print(f"[*] 说明书连续性自检: 范围={cont.get('range')}, 实有段数={cont.get('count')}, 缺口={cont.get('gaps')}")
-
-            # ------------------------------------------------------------------
-            # 4. （可选）访问附图页 (/patent-view/image) 抓取官方附图 (路线B)
-            # ------------------------------------------------------------------
-            if with_figures:
-                img_url = normalize_share_url(share_url, 'image')
-                print(f"[4/4] 访问附图页抓取官方附图 (路线B下载内嵌): {img_url[:80]}...")
-                # clean_url -> {"bytes": body, "is_abst": bool, "sort_tuple": tuple, "url": clean_u}
+            async def fetch_figs():
+                if not with_figures:
+                    return []
+                tab = await context.new_page()
                 collected_figs = {}
 
                 async def on_fig_resp(resp):
                     u = resp.url
-                    # 匹配智慧芽附图相关 CDN 域名
                     if any(domain in u for domain in ["data-fulltext-image.zhihuiya.com", "data-abstract-image.zhihuiya.com", "image.zhihuiya.com"]):
-                        # 忽略小图标、svg 等
                         if any(ext in u.lower() for ext in [".png", ".jpg", ".jpeg"]):
                             clean_u = u.split("?")[0]
                             if clean_u in collected_figs:
                                 return
                             try:
                                 body = await resp.body()
-                                # 安全图片校验：必须具备合法图像魔数头，防止硬编码 1500 字节误杀高度压缩的紧凑 1-bit 黑白附图（如千字节级图 1）
                                 if not body or len(body) < 30:
                                     return
                                 if not (body.startswith(b'\x89PNG') or body.startswith(b'\xff\xd8') or body.startswith(b'GIF') or body.startswith(b'RIFF')):
                                     return
 
                                 is_abst = "data-abstract-image" in u or "abstract" in u.lower()
-
-                                # 解析图号用于自然升序排列
                                 m_d = re.search(r'D(\d{5})', clean_u, re.IGNORECASE)
-                                # 修正 HDA 匹配：精准提取文件名末尾的点前数字序号（避免贪婪误配开头共同前缀）
                                 m_hda = re.search(r'HDA.*?(\d{1,6})\.', clean_u, re.IGNORECASE)
                                 m_imgf = re.search(r'imgf(\d+)', clean_u, re.IGNORECASE)
                                 m_srep = re.search(r'srep(\d+)', clean_u, re.IGNORECASE)
@@ -1275,18 +1406,16 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
                             except Exception:
                                 pass
 
-                page.on("response", on_fig_resp)
+                tab.on("response", on_fig_resp)
                 try:
-                    await page.goto(img_url, timeout=60000, wait_until='domcontentloaded')
-                    await page.wait_for_timeout(3500)
-
-                    # 滚动多轮以触发整批懒加载（扩展滚动轮次以彻底加载全部图片）
+                    await tab.goto(img_url, timeout=60000, wait_until='domcontentloaded')
+                    await tab.wait_for_timeout(2500)
                     for s_round in range(8):
                         prev_cnt = len(collected_figs)
-                        await page.evaluate(r'''() => {
-                            const byClass = Array.from(document.querySelectorAll('div')).find(e => 
+                        await tab.evaluate(r'''() => {
+                            const byClass = Array.from(document.querySelectorAll('div')).find(e =>
                                 /thum-mainsection-left|commen-scroll-loader/.test(String(e.className || '')) && e.clientHeight > 100);
-                            const el = byClass || Array.from(document.querySelectorAll('div')).find(e => 
+                            const el = byClass || Array.from(document.querySelectorAll('div')).find(e =>
                                 e.scrollHeight > e.clientHeight + 100 && e.clientHeight > 150);
                             if (el) {
                                 el.scrollTop = el.scrollTop + Math.round(el.clientHeight * 0.9);
@@ -1294,40 +1423,125 @@ async def fetch_patent_from_share_url(share_url, headless=True, browser_path=Non
                                 window.scrollBy(0, 800);
                             }
                         }''')
-                        await page.wait_for_timeout(1500)
+                        await tab.wait_for_timeout(1200)
                         cur_cnt = len(collected_figs)
-                        if cur_cnt > 0 and cur_cnt == prev_cnt and s_round >= 4:
+                        if cur_cnt > 0 and cur_cnt == prev_cnt and s_round >= 3:
                             break
 
-                    # 排序：摘要附图排首位(0)，全文附图按自然数字升序(1, num)，其余排最后(2)
                     sorted_items = sorted(collected_figs.values(), key=lambda x: x["sort_tuple"])
                     figures_list = []
                     full_idx = 1
                     for i, item in enumerate(sorted_items):
-                        b = item["bytes"]
-                        b64_str = base64.b64encode(b).decode('utf-8')
+                        b64_str = base64.b64encode(item["bytes"]).decode('utf-8')
                         if item["is_abst"]:
                             fig_name = "摘要附图"
                         else:
                             fig_name = f"图 {full_idx}"
                             full_idx += 1
-
                         figures_list.append({
                             "no": str(i + 1),
                             "name": fig_name,
                             "key": os.path.basename(item["url"]),
                             "src": f"data:image/png;base64,{b64_str}"
                         })
-
-                    result['figures'] = figures_list
-                    print(f"    -> 成功抓取并内嵌官方附图: {len(figures_list)} 张")
+                    return figures_list
                 except Exception as e_fig:
                     print(f"    [!] 抓取附图遇到提示: {e_fig}")
+                    return []
+                finally:
+                    await tab.close()
+
+            (claims_orig, claims_trans), (raw_orig, desc_orig, orig_report, desc_trans, trans_report), figures_list = await asyncio.gather(
+                fetch_clms(),
+                fetch_desc(),
+                fetch_figs()
+            )
+
+            print(f"    -> 提取到权利要求原文: {len(claims_orig)} 项 (机翻: {len(claims_trans)} 项)")
+            print(f"    -> 提取到说明书原文段落: {len(desc_orig)} 段 (原始: {len(raw_orig)} 段, 机翻: {len(desc_trans)} 段)")
+            if orig_report.get("actions"):
+                for act in orig_report["actions"]:
+                    print(f"    [✔] 原文段号纠偏门禁: {act}")
+            if with_figures:
+                print(f"    -> 成功抓取并内嵌官方附图: {len(figures_list)} 张")
+
+            # 动态判定实际语种与文件命名后缀
+            sample_blob = "".join(c.get('text', '') for c in claims_orig[:5]) or biblio.get('title', '')
+            if is_chinese_text(sample_blob, thresh=0.15):
+                is_chinese = True
+                result['is_foreign'] = False
+            else:
+                is_chinese = False
+                result['is_foreign'] = True
+
+            # 若 API 未给出 lang_default，使用字符特征兜底推断语种
+            inferred_lang = biblio.get('lang_default', '')
+            if not inferred_lang:
+                if is_chinese:
+                    inferred_lang = 'ZH'
+                elif re.search(r'[\u3040-\u309f\u30a0-\u30ff]', sample_blob):
+                    inferred_lang = 'JA'
+                elif re.search(r'[\uac00-\ud7af\u1100-\u11ff]', sample_blob):
+                    inferred_lang = 'KO'
+                elif re.search(r'[äöüßÄÖÜ]', sample_blob):
+                    inferred_lang = 'DE'
+                elif re.search(r'[éèêëàâùûçôîï]', sample_blob):
+                    inferred_lang = 'FR'
+                elif re.search(r'[а-яА-ЯёЁ]', sample_blob):
+                    inferred_lang = 'RU'
+                else:
+                    inferred_lang = 'EN'
+
+            lang_info = get_lang_info(inferred_lang, is_chinese=is_chinese)
+            result['source_lang'] = lang_info['code']
+            result['source_lang_label'] = lang_info['label']
+            result['lang_suffix'] = lang_info['suffix']
+            biblio['source_lang'] = lang_info['code']
+            biblio['source_lang_label'] = lang_info['label']
+            print(f"    -> 文献语种动态判定: {lang_info['label']} ({lang_info['suffix']})")
+
+            # 对齐权利要求
+            trans_map = {c['no']: c['text'] for c in claims_trans if isinstance(c, dict) and 'no' in c}
+            aligned_claims = []
+            for item in claims_orig:
+                c_no = item['no']
+                orig_txt = item['text']
+                c_key_variants = [f"权{c_no}", str(c_no), f"Claim {c_no}"]
+                custom_trans = next((custom_zh_map[k] for k in c_key_variants if k in custom_zh_map), None)
+                final_zh = custom_trans if custom_trans else (trans_map.get(c_no, "") if trans_mode == 'patsnap' else "")
+                if is_chinese:
+                    aligned_claims.append({"no": f"权{c_no}", "group": "权利要求书", "en": "", "zh": orig_txt})
+                else:
+                    aligned_claims.append({"no": f"权{c_no}", "group": "权利要求书", "en": orig_txt, "zh": final_zh or "（待补）"})
+            result['claims'] = aligned_claims
+
+            # 对齐说明书
+            desc_trans_map = {p['no']: p['text'] for p in desc_trans if isinstance(p, dict) and 'no' in p}
+            aligned_desc = []
+            seen_no = set()
+            for p in desc_orig:
+                p_no = p['no']
+                if p_no in seen_no:
+                    continue
+                seen_no.add(p_no)
+                orig_txt = p['text']
+                p_key_variants = [p_no, str(int(p_no)) if p_no.isdigit() else p_no]
+                custom_trans = next((custom_zh_map[k] for k in p_key_variants if k in custom_zh_map), None)
+                final_zh = custom_trans if custom_trans else (desc_trans_map.get(p_no, "") if trans_mode == 'patsnap' else "")
+                if is_chinese:
+                    aligned_desc.append({"no": p_no, "group": "说明书", "en": "", "zh": orig_txt})
+                else:
+                    aligned_desc.append({"no": p_no, "group": "说明书", "en": orig_txt, "zh": final_zh or "（待补）"})
+            result['description'] = aligned_desc
+
+            result['continuity'] = orig_report
+            result['figures'] = figures_list
+            print(f"[*] 说明书连续性自检: 范围={orig_report.get('range')}, 实有段数={orig_report.get('count')}, 缺口={orig_report.get('gaps')}")
 
         finally:
             await browser.close()
 
-    # 5. 自动归纳附图标记与构件术语字典 (0 Token 消耗)
+    # 3. 自动归纳附图标记与构件术语字典 (0 Token 消耗)
     result['glossary'] = extract_reference_numerals(result.get('claims', []), result.get('description', []))
     print(f"[*] 自动提取附图标记与术语表: 共归纳提取到 {len(result['glossary'])} 个标记构件")
 
@@ -1453,11 +1667,16 @@ def export_as_data_json(patent_data, out_path):
 
     data_payload = {
         "docId": pn,
+        "share_url": patent_data.get('share_url', ''),
         "title": f"{pn} - {title}" if title else pn,
         "subtitle": " · ".join(subtitle_parts),
         "count": len(all_items),
         "claim_count": len(patent_data.get('claims', [])),
         "desc_count": len(patent_data.get('description', [])),
+        "biblio": bib,
+        "source_lang": patent_data.get('source_lang', bib.get('source_lang', '')),
+        "source_lang_label": patent_data.get('source_lang_label', bib.get('source_lang_label', '')),
+        "lang_suffix": patent_data.get('lang_suffix', '中文批注' if not is_foreign else '中外对照'),
         "figures": patent_data.get('figures', []),
         "continuity": patent_data.get('continuity', {}),
         "glossary": patent_data.get('glossary', []),

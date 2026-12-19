@@ -23,6 +23,12 @@ import threading
 import subprocess
 import webbrowser
 
+# 无控制台 (--noconsole) 模式下 stdout/stderr 可能为 None，安全兜底避免 write 报错
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 if hasattr(sys.stderr, 'reconfigure'):
@@ -44,6 +50,10 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+
+# 打包模式下屏蔽可选依赖 numpy，让 openpyxl 捕获 ImportError 优雅降级（保留瘦身效果且不崩溃）
+if getattr(sys, 'frozen', False):
+    sys.modules['numpy'] = None
 
 import openpyxl
 from fetch_share import fetch_patent_from_share_url, export_as_markdown, export_as_data_json, verify_and_heal_description
@@ -170,22 +180,53 @@ class GlobalState:
 
 
 STATE = GlobalState()
+HEARTBEAT = {
+    "connected": False,
+    "last_seen": 0.0,
+    "shutdown_at": 0.0,
+}
+
+
+def resolve_output_dir(out_dir=None):
+    """解析输出目录：优先传入参数，其次读取上次记忆路径。"""
+    candidate = (out_dir or "").strip()
+    if not candidate:
+        cfg = load_config()
+        candidate = (cfg.get("output_dir") or "").strip()
+    if not candidate:
+        raise ValueError("请先选择输出目录。")
+    os.makedirs(candidate, exist_ok=True)
+    cfg = load_config()
+    if cfg.get("output_dir") != candidate:
+        cfg["output_dir"] = candidate
+        save_config(cfg)
+    return candidate
 
 
 def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, target_lang=None, extra_prompt=None, log_cb=None, prog_cb=None):
-    """单篇专利全流程处理：抓取 -> DeepSeek 翻译 -> 导出 MD -> 导出 Data.json -> 渲染 HTML"""
-    output_dir = out_dir or os.path.join(APP_DIR, "output")
-    os.makedirs(output_dir, exist_ok=True)
+    """单篇专利全流程处理：抓取 -> (有sk禁用机翻并走DeepSeek严格翻译 / 无sk走智慧芽机翻) -> 导出 MD -> 导出 Data.json -> 渲染 HTML"""
+    output_dir = resolve_output_dir(out_dir)
 
     orig_stdout = sys.stdout
     def log(msg):
         if log_cb:
             log_cb(msg)
-        else:
-            orig_stdout.write(str(msg) + "\n")
-            orig_stdout.flush()
+        elif orig_stdout is not None:
+            try:
+                orig_stdout.write(str(msg) + "\n")
+                orig_stdout.flush()
+            except Exception:
+                pass
 
     log(f"[*] 开始处理: {url[:70]}...")
+    log(f"[*] 输出目录: {output_dir}")
+
+    # 预先判断是否配置了 DeepSeek API Key (sk)
+    translator = DeepSeekTranslator(api_key=api_key, target_lang=target_lang, extra_prompt=extra_prompt)
+    has_sk = translator.is_configured()
+    # 配置了 sk 时，不使用或回退智慧芽机翻
+    fetch_trans_mode = 'empty' if has_sk else 'patsnap'
+    log(f"[*] 翻译方式: {'DeepSeek 大模型翻译' if has_sk else '智慧芽机翻'}")
 
     # 1. 抓取专利原文与元数据
     loop = asyncio.new_event_loop()
@@ -203,6 +244,7 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
         patent_data = loop.run_until_complete(fetch_patent_from_share_url(
             url, 
             headless=True,
+            trans_mode=fetch_trans_mode,
             with_figures=with_figures
         ))
     finally:
@@ -212,18 +254,35 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
     bib = patent_data.get('biblio', {})
     pn = bib.get('pn') or 'PATENT'
     title = bib.get('title') or ''
+    lang_suffix = patent_data.get('lang_suffix') or ('中文批注' if not patent_data.get('is_foreign', True) else '中外对照')
 
-    # 2. 调用 DeepSeek 翻译（若可用）
-    translator = DeepSeekTranslator(api_key=api_key, target_lang=target_lang, extra_prompt=extra_prompt)
-    if translator.is_configured() and patent_data.get('is_foreign', True):
+    # 2. 若已配置 sk 且为外文专利，强制执行 DeepSeek 严格翻译（禁止回退机翻）
+    if has_sk and patent_data.get('is_foreign', True):
         extra_hint = f" (含附加提示词: {len(translator.extra_prompt)} 字)" if translator.extra_prompt else ""
-        log(f"[+] [{pn}] 检测到 DeepSeek 配置，正在启动大模型高精专利翻译 (目标语言: {translator.target_lang}{extra_hint})...")
+        log(f"[+] [{pn}] 启动 DeepSeek 严格专利翻译 (目标语言: {translator.target_lang}{extra_hint})...")
         def on_prog(cur, tot, itype):
             if prog_cb:
                 prog_cb(cur, tot, itype)
-        patent_data = translate_patent_data_sync(patent_data, api_key=api_key, progress_callback=on_prog, target_lang=translator.target_lang, extra_prompt=translator.extra_prompt)
+        try:
+            patent_data = translate_patent_data_sync(
+                patent_data,
+                api_key=api_key,
+                progress_callback=on_prog,
+                target_lang=translator.target_lang,
+                extra_prompt=translator.extra_prompt
+            )
+        except Exception as e_tr:
+            raise RuntimeError(f"[{pn}] DeepSeek 翻译失败（已配置 sk，禁止回退智慧芽机翻）: {e_tr}")
+
         qual = patent_data.get("translation_quality", {})
         log(f"[✔] [{pn}] 翻译门禁质检报告: 权项覆盖率 {qual.get('claim_coverage', '-')}, 说明书覆盖率 {qual.get('desc_coverage', '-')}")
+        if not qual.get("is_all_clean", False):
+            miss_c = qual.get("missing_claims", [])
+            miss_p = qual.get("missing_paras", [])
+            raise RuntimeError(
+                f"[{pn}] DeepSeek 翻译未全部完成（已配置 sk，禁止回退智慧芽机翻）！"
+                f"未译权项: {miss_c or '无'}，未译段落数: {len(miss_p)}。"
+            )
         from fetch_share import extract_reference_numerals
         patent_data['glossary'] = extract_reference_numerals(patent_data.get('claims', []), patent_data.get('description', []))
 
@@ -246,8 +305,8 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
     with open(raw_path, "w", encoding="utf-8") as f:
         json.dump(patent_data, f, ensure_ascii=False, indent=2)
 
-    # 3. 导出 Markdown (存入 _intermediates 子目录)
-    md_path = os.path.join(inter_dir, f"{pn}_全文_中英对照.md")
+    # 3. 导出 Markdown (按实际语种动态命名，存入 _intermediates 子目录)
+    md_path = os.path.join(inter_dir, f"{pn}_全文_{lang_suffix}.md")
     export_as_markdown(patent_data, md_path)
     log(f"[+] [{pn}] Markdown 已生成: {md_path}")
 
@@ -255,8 +314,8 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
     data_path = os.path.join(inter_dir, f"{pn}_data.json")
     export_as_data_json(patent_data, data_path)
 
-    # 5. 生成单文件 HTML (输出至根目录，命名为 [本机版])
-    html_path = os.path.join(output_dir, f"{pn}_中英对照_[本机版].html")
+    # 5. 生成单文件 HTML (按实际语种动态命名，不再统一叫中英对照)
+    html_path = os.path.join(output_dir, f"{pn}_{lang_suffix}_[本机版].html")
     tpl_path = os.path.join(BASE_DIR, "templates", "page_local.html")
     if not os.path.exists(tpl_path):
         raise FileNotFoundError(f"找不到 HTML 模板: {tpl_path}")
@@ -300,10 +359,17 @@ def process_single_patent(url, api_key=None, out_dir=None, with_figures=True, ta
     html_size_kb = round(os.path.getsize(html_path) / 1024, 1)
     log(f"[✔] [{pn}] HTML 单文件生成完成: {html_path} ({html_size_kb} KB)")
 
+    if sys.platform == 'win32' and not log_cb:
+        try:
+            subprocess.Popen(f'explorer.exe /select,"{os.path.abspath(html_path)}"', shell=True)
+        except Exception:
+            pass
+
     return {
         "ok": True,
         "pn": pn,
         "title": title,
+        "lang_suffix": lang_suffix,
         "html_path": html_path,
         "size_kb": html_size_kb
     }
@@ -413,21 +479,49 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/open":
             qs = parse_qs(parsed.query)
             target = unquote(qs.get("target", [""])[0])
+            ok = False
+            err = ""
             if target and os.path.exists(target):
-                webbrowser.open("file://" + os.path.abspath(target))
+                abs_t = os.path.normpath(os.path.abspath(target))
+                try:
+                    if sys.platform == 'win32':
+                        os.startfile(abs_t)
+                    else:
+                        webbrowser.open("file://" + abs_t)
+                    ok = True
+                except Exception as e:
+                    err = str(e)
+            else:
+                err = f"文件不存在: {target}"
             self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b'{"ok":true}')
+            self.wfile.write(json.dumps({"ok": ok, "error": err}, ensure_ascii=False).encode("utf-8"))
         elif path == "/api/open-folder":
             qs = parse_qs(parsed.query)
             target = unquote(qs.get("target", [""])[0])
-            out_dir = target if (target and os.path.isdir(target)) else os.path.join(APP_DIR, "output")
-            os.makedirs(out_dir, exist_ok=True)
-            if sys.platform == 'win32':
-                subprocess.Popen(f'explorer "{os.path.abspath(out_dir)}"', shell=True)
+            cfg = load_config()
+            saved_dir = (cfg.get("output_dir") or "").strip()
+            out_path = target if (target and os.path.exists(target)) else saved_dir
+            ok = False
+            err = ""
+            if out_path and sys.platform == 'win32':
+                abs_p = os.path.normpath(os.path.abspath(out_path))
+                try:
+                    if os.path.isfile(abs_p):
+                        subprocess.Popen(['explorer.exe', f'/select,{abs_p}'])
+                    else:
+                        os.makedirs(abs_p, exist_ok=True)
+                        os.startfile(abs_p)
+                    ok = True
+                except Exception as e:
+                    err = str(e)
+            else:
+                err = f"路径不存在: {out_path}"
             self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b'{"ok":true}')
+            self.wfile.write(json.dumps({"ok": ok, "error": err}, ensure_ascii=False).encode("utf-8"))
         else:
             self.send_error(404)
 
@@ -442,21 +536,62 @@ class RequestHandler(BaseHTTPRequestHandler):
             data = {}
 
         if path == "/api/config":
-            new_key = data.get("api_key", "").strip()
+            new_key = data.get("api_key", None)
             new_lang = data.get("target_lang", "").strip()
             new_prompt = data.get("extra_prompt", None)
+            new_out_dir = data.get("output_dir", None)
             cfg = load_config()
-            if new_key:
-                cfg["api_key"] = new_key
+            if new_key is not None:
+                cfg["api_key"] = new_key.strip()
             if new_lang:
                 cfg["target_lang"] = new_lang
             if new_prompt is not None:
                 cfg["extra_prompt"] = new_prompt.strip()
+            if new_out_dir is not None:
+                cfg["output_dir"] = new_out_dir.strip()
             save_config(cfg)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
+
+        elif path == "/api/pick-folder":
+            selected = ""
+            if sys.platform == 'win32':
+                cfg = load_config()
+                init_dir = (cfg.get("output_dir") or "").replace("'", "''")
+                ps_script = (
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "$owner = New-Object System.Windows.Forms.Form; "
+                    "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+                    "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                    "$f.Description = '请选择输出目录'; "
+                    "$f.ShowNewFolderButton = $true; "
+                    + (f"if (Test-Path -LiteralPath '{init_dir}') {{ $f.SelectedPath = '{init_dir}' }}; " if init_dir else "")
+                    + "if ($f.ShowDialog($owner) -eq 'OK') { [Console]::Write($f.SelectedPath) }; "
+                    "$owner.Dispose()"
+                )
+                try:
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                        capture_output=True, text=True, timeout=120,
+                        startupinfo=si,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    )
+                    selected = (proc.stdout or "").strip()
+                except Exception:
+                    selected = ""
+            if selected:
+                cfg = load_config()
+                cfg["output_dir"] = selected
+                save_config(cfg)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": bool(selected), "output_dir": selected}, ensure_ascii=False).encode("utf-8"))
 
         elif path == "/api/test-deepseek":
             req_key = data.get("api_key", "").strip() or None
@@ -472,19 +607,47 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
 
+        elif path == "/api/heartbeat":
+            HEARTBEAT["connected"] = True
+            HEARTBEAT["last_seen"] = time.time()
+            HEARTBEAT["shutdown_at"] = 0.0
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        elif path == "/api/shutdown":
+            # 留出 2.5 秒缓冲，区分“刷新页面”与“真正关闭标签页”
+            if HEARTBEAT["connected"]:
+                HEARTBEAT["shutdown_at"] = time.time() + 2.5
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
         elif path == "/api/start":
             url = data.get("url", "").strip()
             api_key = data.get("api_key", "").strip() or None
+            out_dir = data.get("output_dir", "").strip() or None
             with_figures = bool(data.get("with_figures", True))
             target_lang = data.get("target_lang", "中文").strip() or "中文"
             extra_prompt = data.get("extra_prompt", "").strip() or None
             if not url:
                 self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(b'{"ok":false,"error":"URL cannot be empty"}')
+                self.wfile.write(json.dumps({"ok": False, "error": "URL 不能为空"}, ensure_ascii=False).encode("utf-8"))
+                return
+            try:
+                out_dir = resolve_output_dir(out_dir)
+            except Exception as e_dir:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(e_dir)}, ensure_ascii=False).encode("utf-8"))
                 return
 
-            t = threading.Thread(target=run_single_pipeline_worker, args=(url, api_key, None, with_figures, target_lang, extra_prompt))
+            t = threading.Thread(target=run_single_pipeline_worker, args=(url, api_key, out_dir, with_figures, target_lang, extra_prompt))
             t.daemon = True
             t.start()
 
@@ -544,16 +707,26 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/start-batch":
             tasks = data.get("tasks", [])
             api_key = data.get("api_key", "").strip() or None
+            out_dir = data.get("output_dir", "").strip() or None
             with_figures = bool(data.get("with_figures", True))
             target_lang = data.get("target_lang", "中文").strip() or "中文"
+            extra_prompt = data.get("extra_prompt", "").strip() or None
             if not tasks:
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(json.dumps({"ok": False, "error": "任务列表不能为空"}, ensure_ascii=False).encode("utf-8"))
                 return
+            try:
+                out_dir = resolve_output_dir(out_dir)
+            except Exception as e_dir:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(e_dir)}, ensure_ascii=False).encode("utf-8"))
+                return
 
-            t = threading.Thread(target=run_batch_pipeline_worker, args=(tasks, api_key, None, with_figures, target_lang))
+            t = threading.Thread(target=run_batch_pipeline_worker, args=(tasks, api_key, out_dir, with_figures, target_lang, extra_prompt))
             t.daemon = True
             t.start()
 
@@ -615,12 +788,38 @@ def main():
     print(f"[*] 本地 WebUI 控制台运行于: {url}")
     print("[*] 正在启动并打开默认浏览器...")
 
-    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    # 关闭页面自动退出看门狗：仅在网页主动关闭（/api/shutdown）且无刷新心跳时优雅退出，
+    # 避免浏览器对后台标签页定时器节流导致服务被误关
+    def watchdog():
+        while True:
+            time.sleep(1.0)
+            if not HEARTBEAT["connected"]:
+                continue
+            now = time.time()
+            is_busy = False
+            try:
+                st = STATE.get_state()
+                is_busy = (st.get("status") == "running")
+            except Exception:
+                pass
+            if is_busy:
+                HEARTBEAT["shutdown_at"] = 0.0
+                continue
+            if HEARTBEAT["shutdown_at"] > 0 and now >= HEARTBEAT["shutdown_at"]:
+                server.shutdown()
+                break
+
+    t_wd = threading.Thread(target=watchdog, daemon=True)
+    t_wd.start()
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[*] 服务已停止。")
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

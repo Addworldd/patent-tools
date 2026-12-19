@@ -6,5 +6,6 @@
   "concurrency": 5,
   "batch_size": 5,
   "target_lang": "中文",
-  "extra_prompt": ""
+  "extra_prompt": "",
+  "output_dir": ""
 }
