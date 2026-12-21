@@ -2051,6 +2051,43 @@ async function idbLoadHandle() {
   } catch (e) { return null; }
 }
 
+function getCurrentDirPath() {
+  try {
+    if (window.location.protocol !== 'file:') return '';
+    let p = decodeURIComponent(window.location.pathname || '');
+    // Windows file:///D:/... -> D:\...
+    if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
+    const idx = p.lastIndexOf('/');
+    if (idx <= 0) return '';
+    const dir = p.slice(0, idx);
+    return /^[a-zA-Z]:\//.test(dir) ? dir.replace(/\//g, '\\') : dir;
+  } catch (e) { return ''; }
+}
+
+function copyTextSync(text) {
+  if (!text) return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) return true;
+  } catch (e) {}
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 async function saveSingleHtmlInPlace() {
   const html = buildSelfContainedHtml();
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
@@ -2078,13 +2115,21 @@ async function saveSingleHtmlInPlace() {
       toast(`已直接保存到本文件（共 ${S.marks.length} 条批注）`, 2600);
       return true;
     } catch (err) {
+      console.warn('复用已绑定文件句柄失败，需重新绑定:', err);
       S.fileHandle = null;
     }
   }
 
-  // 2. 首次保存：通过原生选择器绑定当前文件并永久记忆句柄
+  // 2. 首次保存：同步复制当前文件所在目录，提示用户粘贴目录并覆盖原文件
   if (window.showSaveFilePicker) {
     try {
+      const dirPath = getCurrentDirPath();
+      const copied = dirPath ? copyTextSync(dirPath) : false;
+      if (copied) {
+        toast('首次保存：所在目录已复制，请在地址栏粘贴并覆盖原文件', 4500);
+      } else if (dirPath) {
+        toast(`首次保存请覆盖原文件：${dirPath}`, 4500);
+      }
       const handle = await window.showSaveFilePicker({
         id: 'patent_anno_single_file',
         suggestedName: defaultName,
