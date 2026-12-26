@@ -269,9 +269,15 @@ def extract_figure_labels(text):
     return list(labels)
 
 
+PARAGRAPH_ANCHOR = re.compile(r'\[([0-9０-９]{1,4})\]|【([0-9０-９]{1,4})】|<([0-9０-９]{1,4})>|＜([0-9０-９]{1,4})＞')
+
+
+def paragraph_anchor_number(match):
+    return str(int(next(value for value in match.groups() if value))).zfill(4)
+
+
 def extract_reviews_by_patent(doc_root):
     """从正文与单元格中解析每篇对比文件的下划线评述及全部引用段落。"""
-    para_pattern = re.compile(r'\[(\d{4})\]|【(\d{4})】')
     all_paras = []
     for p in doc_root.iterfind('.//w:p', NS):
         runs = [
@@ -332,7 +338,7 @@ def extract_reviews_by_patent(doc_root):
 
         # 2. 遇到新的文献小标题（如“相关文献1”、“对比文件2评述”、“D1（CN121762858A）”），自然切换到新文献
         m = header_pattern.search(txt)
-        if m and (len(txt) <= 60 or '：' in txt or ':' in txt or '意见' in txt or '评述' in txt or '公开' in txt or '比对' in txt or re.search(r'[\[【]\d{4}[\]】]', txt)):
+        if m and (len(txt) <= 60 or '：' in txt or ':' in txt or '意见' in txt or '评述' in txt or '公开' in txt or '比对' in txt or PARAGRAPH_ANCHOR.search(txt)):
             # 排除表格表头（“公开号”和“申请人”并存的情况）
             if not ('公开号' in txt and '申请人' in txt):
                 raw_idx = m.group(1) or m.group(2)
@@ -360,8 +366,8 @@ def extract_reviews_by_patent(doc_root):
             u_list = p_info['underlines']
 
             # 无论是否有下划线，只要正文提及了段落号 [00XX]，均收录至 all_mentioned_paras
-            anchors = list(para_pattern.finditer(txt))
-            mentioned = {m.group(1) or m.group(2) for m in anchors}
+            anchors = list(PARAGRAPH_ANCHOR.finditer(txt))
+            mentioned = {paragraph_anchor_number(m) for m in anchors}
             all_mentioned_paras.update(mentioned)
 
             # 提取正文评述中涉及的图号
@@ -383,7 +389,7 @@ def extract_reviews_by_patent(doc_root):
                         break
                     if start < anchor.start():
                         scoped.append((para_no, txt[start:anchor.start()]))
-                    para_no = anchor.group(1) or anchor.group(2)
+                    para_no = paragraph_anchor_number(anchor)
                     start = max(start, anchor.end())
                 if start < end:
                     scoped.append((para_no, txt[start:end]))
@@ -425,7 +431,9 @@ def clean_underline_text(text):
     t = text.strip()
     if 'HYPERLINK' in t or 'http://' in t or 'https://' in t:
         return ''
-    t = re.sub(r'^[\[【]\d{4}[\]】][\s:：]*', '', t)
+    anchor = PARAGRAPH_ANCHOR.match(t)
+    if anchor:
+        t = t[anchor.end():].lstrip(' \t\r\n:：')
     t = re.sub(r'[\(（]$', '', t)
     return t.strip()
 
@@ -436,9 +444,9 @@ def split_ellipsis(text):
     result = []
     for p in parts:
         p_clean = p.strip(' ，,。、：:；;')
-        if len(p_clean) >= 4:
+        if len(p_clean) >= 3:
             result.append(p_clean)
-    return result if result else ([text] if len(text) >= 4 else [])
+    return result if result else ([text] if len(text) >= 3 else [])
 
 
 def parse_report(docx_path):

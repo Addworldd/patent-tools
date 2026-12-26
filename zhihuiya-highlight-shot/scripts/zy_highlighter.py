@@ -32,7 +32,7 @@ import os
 import re
 import asyncio
 import unicodedata
-from PIL import Image
+from PIL import Image, ImageChops
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
@@ -80,54 +80,85 @@ def get_browser_executable(preferred_path=None):
 
 JS_SUMMARY_FIELDS = r'''
     function summaryValue(text) {
-        const value = (text || '').trim();
+        const value = (text || '').replace(/\s+/gu, ' ').trim();
         return /^(?:[-—]+|暂无数据|暂无|加载中[.…]*|无法获取标题|未知申请人)$/u.test(value) ? '' : value;
     }
 
-    function readApplicant() {
+    function readApplicant(allowFallback) {
         function cleanName(name) {
             return summaryValue(name.replace(/^\[标\]/, '').replace(/\([^\)]+\)/g, '').replace(/（[^）]+）/g, '')
                 .replace(/^(?:当前|原始)?申请(?:\(专利权\)|（专利权）)?人[\s:：|\n]*/g, '')
                 .replace(/^(?:当前|原始)?权利人[\s:：|\n]*/g, ''));
         }
 
-        const labels = new Set(['当前申请(专利权)人', '原始申请(专利权)人', '申请(专利权)人', '申请人']);
+        function formatApplicants(values) {
+            const names = values.filter(Boolean);
+            return names.slice(0, 3).join('、') + (names.length > 3 ? '等' : '');
+        }
+
+        const labels = ['[标]当前申请(专利权)人', '当前申请(专利权)人',
+            '[标]原始申请(专利权)人', '原始申请(专利权)人', '申请(专利权)人', '申请人'];
+        const labelText = el => (el.innerText || '').trim().normalize('NFKC');
+
+        const summaryLabels = [...document.querySelectorAll('.abst__layout-row > .abst__layout-label')]
+            .filter(el => el.getClientRects().length);
+        const applicantRows = labels.flatMap(label => summaryLabels.filter(el => labelText(el) === label));
+        for (const label of applicantRows) {
+            const names = label.nextElementSibling?.querySelectorAll(
+                '.row .name, .row .el-popover__reference-wrapper > .el-popover__reference'
+            ) || [];
+            const applicant = formatApplicants([...names]
+                .filter(el => el.getClientRects().length)
+                .map(el => cleanName(el.innerText)));
+            if (applicant || !allowFallback) return applicant;
+        }
+        if (applicantRows.length) return '';
+
+        function readLegacyValue(el) {
+            if (!el?.getClientRects().length) return '';
+            const names = (el.innerText || '').split(/\r\n?|\n/u).map(cleanName);
+            return names.some(name => name.includes('发明人')) ? '' : formatApplicants(names);
+        }
+
         const leaves = [...document.querySelectorAll('*')].filter(el =>
-            el.children.length === 0 && labels.has((el.innerText || '').trim()));
+            el.children.length === 0 && el.getClientRects().length && labels.includes(labelText(el)));
         for (const leaf of leaves) {
-            let parent = leaf.parentElement;
-            for (let i = 0; i < 3 && parent; i++) {
-                const next = parent.nextElementSibling;
-                if (next) {
-                    const val = cleanName(next.innerText || '');
-                    if (val && !val.includes('发明人') && val.length >= 2) return val;
-                }
-                parent = parent.parentElement;
+            const direct = readLegacyValue(leaf.nextElementSibling);
+            if (direct) return direct;
+            let labelRow = leaf.parentElement;
+            for (let i = 0; i < 3 && labelRow; i++) {
+                const val = readLegacyValue(labelRow.nextElementSibling);
+                if (val) return val;
+                labelRow = labelRow.parentElement;
             }
         }
         const text = document.body?.innerText || '';
-        const m = text.match(/(?:当前申请\(专利权\)人|原始申请\(专利权\)人|申请\(专利权\)人)[\s\S]{0,10}?\|\s*([^|\n\r]+)/);
+        const m = text.match(/(?:当前申请\(专利权\)人|原始申请\(专利权\)人|申请\(专利权\)人)[\s\S]{0,10}?\|\s*([^|\n\r]+)/u);
         if (m) {
             const val = cleanName(m[1]);
-            if (val && !val.includes('发明人') && val.length >= 2) return val;
+            if (val && !val.includes('发明人')) return val;
         }
         return '';
     }
 
-    function readSummary() {
+    function readSummary(allowFallback = false) {
         const titleSelector = '.patent-app__title-context, .patent-title, h1';
         const tabTitle = document.title.match(/^\s*[A-Z0-9]+\s+(.+?)\s*-\s*专利详情页/u)?.[1];
         const title = summaryValue(tabTitle) || [...document.querySelectorAll(titleSelector)]
             .filter(el => el.getClientRects().length)
             .map(el => summaryValue(el.innerText)).find(Boolean) || '';
-        return {title, applicant: readApplicant()};
+        return {title, applicant: readApplicant(allowFallback)};
     }
 '''
 
-JS_READ_SUMMARY = '() => {' + JS_SUMMARY_FIELDS + 'return readSummary();}'
+JS_READ_SUMMARY = '() => {' + JS_SUMMARY_FIELDS + 'return readSummary(true);}'
 JS_SUMMARY_READY = '() => {' + JS_SUMMARY_FIELDS + '''
-    const {title, applicant} = readSummary();
-    return Boolean(title && applicant);
+    const summary = readSummary();
+    if (summary.title && summary.applicant) return summary;
+    if (document.body?.innerText.includes('您访问专利详情页的频次达到了预设上限')) {
+        return {...summary, rateLimited: true};
+    }
+    return null;
 }'''
 
 
@@ -181,14 +212,19 @@ JS_PARAGRAPH_DOM = r'''
     const labelSelector = 'b.d_n, .paragraph-num, .desc-p-num';
     const blockSelector = 'p, div, section, li';
     const numberedSelector = '[p], [data-p]';
-    const paragraphPrefix = /^(?:\[(\d{4})\]|【(\d{4})】)\s*/u;
-    const loneNumber = /^(?:\[\d+\]|【\d+】|\d+)$/u;
+    const paragraphPrefix = /^(?:\[(\d{1,4})\]|【(\d{1,4})】|<(\d{1,4})>)\s*/u;
+    const bareNumber = /^\d{1,4}$/u;
     const compactScript = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
     const han = /\p{Script=Han}/u;
 
+    function keepSpace(before, after) {
+        return before && after && !han.test(before) && !han.test(after);
+    }
+
     function normalize(text) {
         return text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim()
-            .replace(/(?<=\p{Script=Han}) | (?=\p{Script=Han})/gu, '');
+            .replace(/(.) (?=(.))/gsu, (space, before, after) =>
+                keepSpace(before, after) ? space : before);
     }
 
     function visible(el) {
@@ -200,20 +236,20 @@ JS_PARAGRAPH_DOM = r'''
         if (column) return column;
         if (translation) return document.querySelector('.translation-block');
         return ['.orgin_desc', '.original_desc', '.desc-render', '.patent-app-view__desc',
-                '.patent-app__content-view'].map(selector => document.querySelector(selector))
-            .find(el => el && visible(el));
+                '.patent-app__content-view'].map(selector => [...document.querySelectorAll(selector)]
+            .find(el => visible(el) && !el.closest('.translation-block'))).find(Boolean);
     }
 
     function paragraphNumber(el) {
-        for (const attr of ['p', 'data-p']) {
-            const value = (el.getAttribute(attr) || '').normalize('NFKC').trim();
-            if (/^\d{1,6}$/.test(value)) return String(Number(value)).padStart(4, '0');
-        }
-        const text = (el.innerText || '').normalize('NFKC').trim();
-        const prefix = text.match(paragraphPrefix);
-        if (prefix) return prefix[1] || prefix[2];
-        if (el.matches(labelSelector) && /^\d{1,6}$/.test(text)) {
-            return String(Number(text)).padStart(4, '0');
+        const text = normalize(el.innerText || '');
+        const printed = text.match(paragraphPrefix);
+        if (printed) return (printed[1] || printed[2] || printed[3]).padStart(4, '0');
+        const label = el.matches(labelSelector) ? el : el.querySelector(labelSelector);
+        if (label && visible(label)) {
+            const labelText = normalize(label.innerText || '');
+            const prefix = labelText.match(paragraphPrefix);
+            if (prefix && prefix[0] === labelText) return (prefix[1] || prefix[2] || prefix[3]).padStart(4, '0');
+            if (bareNumber.test(labelText)) return labelText.padStart(4, '0');
         }
         return null;
     }
@@ -222,12 +258,14 @@ JS_PARAGRAPH_DOM = r'''
         if (!root) return [];
         const translation = root.closest('.translation-block');
         const blocks = [...root.querySelectorAll(blockSelector + ', ' + numberedSelector)]
-            .filter(el => visible(el) && el.closest('.translation-block') === translation);
+            .filter(el => visible(el) && el.closest('.translation-block') === translation
+                && !el.closest('.pt_nodata, .no-data, nav, [aria-busy="true"]'));
         const leaves = new Set(blocks.filter(el => !el.querySelector(blockSelector + ', ' + numberedSelector)));
+        const wrappers = new Set(blocks.filter(el => el.matches(numberedSelector)
+            && !el.parentElement.closest(numberedSelector)));
         const entries = new Map();
         for (const el of blocks) {
-            // 容器的首段可能带编号，只在实际段落或显式属性上读取段号。
-            if (el.matches(numberedSelector) || leaves.has(el)) {
+            if (wrappers.has(el) || (leaves.has(el) && !el.closest(numberedSelector))) {
                 const number = paragraphNumber(el);
                 if (number) entries.set(el, {number, elements: [el]});
             }
@@ -235,18 +273,14 @@ JS_PARAGRAPH_DOM = r'''
         for (const label of root.querySelectorAll(labelSelector + ', span, b, strong')) {
             if (!visible(label) || label.closest('.translation-block') !== translation) continue;
             const siteLabel = label.matches(labelSelector);
-            if (!siteLabel && !loneNumber.test(normalize(label.innerText || ''))) continue;
+            const labelText = normalize(label.innerText || '');
+            if (!siteLabel && labelText.match(paragraphPrefix)?.[0] !== labelText) continue;
             const number = paragraphNumber(label);
             const explicit = label.closest(numberedSelector);
             const block = label.closest(blockSelector);
-            const el = explicit && entries.has(explicit) ? explicit
+            const el = wrappers.has(explicit) ? explicit
                 : leaves.has(block) ? block : label;
-            // 页面属性可能记录渲染序号，显式段号标签优先。
-            if (number && (siteLabel || !entries.has(el))) entries.set(el, {number, elements: [el]});
-        }
-        for (const [el, entry] of entries) {
-            const parent = entries.get(el.parentElement?.closest(numberedSelector));
-            if (parent?.number === entry.number) entries.delete(el);
+            if (number && !entries.has(el)) entries.set(el, {number, elements: [el]});
         }
 
         const claimed = new Set();
@@ -254,11 +288,12 @@ JS_PARAGRAPH_DOM = r'''
             const labelText = normalize(el.querySelector(labelSelector)?.innerText || el.innerText || '');
             const text = normalize(el.innerText || '');
             // 编号独占一行时，正文可能位于后续同级段落节点。
-            if (text !== labelText || !(loneNumber.test(text) || !text)) continue;
+            if (text !== labelText || !(text.match(paragraphPrefix)?.[0] === text
+                || (el.matches(labelSelector) || el.querySelector(labelSelector)) && bareNumber.test(text))) continue;
             for (let sib = el.nextElementSibling; sib; sib = sib.nextElementSibling) {
-                if (entries.has(sib) || sib.matches(numberedSelector + ', h1,h2,h3,h4,h5,h6,hr')
+                if (entries.has(sib) || sib.matches('h1,h2,h3,h4,h5,h6,hr')
                     || [...sib.querySelectorAll(blockSelector + ', span, b, strong, ' + numberedSelector
-                        + ', ' + labelSelector)].some(child => entries.has(child) || child.matches(numberedSelector))) break;
+                        + ', ' + labelSelector)].some(child => entries.has(child))) break;
                 if (!sib.matches(blockSelector + ', span')) break;
                 if (visible(sib) && (sib.innerText || '').trim()) {
                     entry.elements.push(sib);
@@ -267,9 +302,9 @@ JS_PARAGRAPH_DOM = r'''
                 }
             }
         }
-        for (const el of leaves) {
-            if (!claimed.has(el) && !entries.has(el) && !el.closest(numberedSelector)
-                && !el.querySelector(labelSelector) && /[\p{L}\p{N}]/u.test(el.innerText || '')) {
+        for (const el of new Set([...wrappers, ...leaves])) {
+            if (!claimed.has(el) && !entries.has(el) && (wrappers.has(el) || !el.closest(numberedSelector))
+                && /[\p{L}\p{N}]/u.test(el.innerText || '')) {
                 entries.set(el, {number: null, elements: [el]});
             }
         }
@@ -304,7 +339,8 @@ JS_PARAGRAPH_DOM = r'''
                 if (/^\s+$/u.test(normalized)) {
                     pendingSpace ||= entry;
                 } else {
-                    if (pendingSpace && text && !han.test(text.at(-1)) && !han.test(normalized[0])) {
+                    if (pendingSpace && keepSpace(text.slice(-2).match(/.$/su)?.[0],
+                        String.fromCodePoint(normalized.codePointAt(0)))) {
                         text += ' ';
                         offsets.push(pendingSpace);
                     }
@@ -371,9 +407,29 @@ JS_PARAGRAPH_DOM = r'''
             if (boundary(quoteChars[0]) && boundary(before)) continue;
             if (boundary(quoteChars.at(-1)) && boundary(after)) continue;
             if (/\p{N}$/u.test(quote) && /^(?:[.,]\p{N}|[′'])/u.test(text.slice(end))) continue;
-            ranges.push({start, end, score: 1});
+            ranges.push({start, end, score: 1, sync: true});
         }
         return ranges;
+    }
+
+    function translationRanges(translated, quote) {
+        const {text, candidates} = translated;
+        const hits = matchRanges(text, quote, 'translation', candidates, true);
+        if (hits.some(hit => hit.score === 1)) return hits;
+        // 带各自标识的并列分句可能在原文和译文中分成相邻的独立句子。
+        const clauses = quote.split(/[,，]/u).map(part => part.trim());
+        if (clauses.length === 2 && clauses.every(part => comparable(part).hanCount >= 8 && /\p{N}/u.test(part))) {
+            const separate = clauses.map(part => matchRanges(text, part, 'translation', candidates));
+            if (separate.every(ranges => ranges.length === 1
+                && ranges[0].score >= 0.65 && (ranges[0].score === 1 || ranges[0].lexical >= 0.50))) {
+                const [first, second] = separate.map(([hit]) => candidates.findIndex(s =>
+                    s.start <= hit.start && hit.end <= s.end));
+                if (first >= 0 && second === first + 1) {
+                    return separate.map(([hit]) => ({...hit, sync: true}));
+                }
+            }
+        }
+        return hits;
     }
 
     function comparable(text) {
@@ -445,7 +501,17 @@ JS_PARAGRAPH_DOM = r'''
             .replace(paragraphPrefix, '');
     }
 
-    function matchRanges(text, quote, mode, candidates) {
+    function literalClauses(text, excerpt) {
+        const clauses = excerpt.split(/,/u).map(clause => clause.trim().replace(/[。．.!！?？；;]+$/u, ''));
+        if (clauses.length !== 2 || !clauses.every(clause => comparable(clause).hanCount >= 8)) return [];
+        const [first, second] = clauses.map(clause => literalRanges(text, clause, false));
+        if (first.length !== 1 || second.length !== 1) return [];
+        const gap = text.slice(first[0].end, second[0].start);
+        if (first[0].end > second[0].start || gap.length > 60 || /[。.!?;\n]/u.test(gap)) return [];
+        return [first[0], second[0]];
+    }
+
+    function matchRanges(text, quote, mode, candidates, allowParaphrase = false) {
         if (!quote) return [];
         const exact = literalRanges(text, quote, mode !== 'literal');
         if (exact.length) return exact;
@@ -460,7 +526,7 @@ JS_PARAGRAPH_DOM = r'''
             const excerpt = part.text.trim().replace(paragraphPrefix, '');
             const literal = literalRanges(text, excerpt.replace(/[。．.!！?？；;]+$/u, ''), mode !== 'literal');
             if (literal.length || mode === 'literal') {
-                ranges.push(...literal);
+                ranges.push(...(literal.length ? literal : literalClauses(text, excerpt)));
                 continue;
             }
             const sample = characterize(excerpt);
@@ -480,6 +546,21 @@ JS_PARAGRAPH_DOM = r'''
                     const lexicalRunnerUp = Math.max(0, ...scored.slice(1).map(range => range.lexical));
                     best.sync = best.lexical >= 0.55 && best.lexical - lexicalRunnerUp >= 0.10;
                     ranges.push(best);
+                } else if (allowParaphrase && candidates.length <= 5 && !/\p{N}/u.test(excerpt)
+                    && sample.comparable.hanCount >= 8) {
+                    const {hanLetters, pairs} = sample.comparable;
+                    const relaxed = candidates.map(candidate => {
+                        const commonPairs = shared(pairs, candidate.comparable.pairs);
+                        const score = commonPairs >= 2
+                            ? 0.45 * shared(hanLetters, candidate.comparable.hanLetters) / hanLetters.size
+                                + 0.55 * commonPairs / pairs.size
+                            : 0;
+                        return {start: candidate.start, end: candidate.end, score, sync: true};
+                    }).sort((a, b) => b.score - a.score);
+                    const [closest, runnerUp] = relaxed;
+                    if (closest?.score >= 0.36 && closest.score - (runnerUp?.score || 0) >= 0.08) {
+                        ranges.push(closest);
+                    }
                 }
             } else {
                 ranges.push(...scored.filter(range => range.score >= 0.50));
@@ -539,6 +620,31 @@ JS_PARAGRAPH_DOM = r'''
 '''
 
 
+JS_DESCRIPTION_STATE = r'''() => {
+''' + JS_PARAGRAPH_DOM + r'''
+    if ([...document.querySelectorAll('.desc-render .pt_nodata, .desc-render .no-data')].some(visible)) {
+        return {isChinese: false, count: 0};
+    }
+    const root = descriptionRoot(false);
+    if (!root || root.closest('[aria-busy="true"]')) return null;
+    let count = 0;
+    let sample = '';
+    for (const p of paragraphCatalog(root)) {
+        const text = p.elements.map(el => (el.innerText || '').trim())
+            .join(' ').normalize('NFKC').replace(paragraphPrefix, '');
+        if (!/\p{L}/u.test(text)) continue;
+        count++;
+        if (sample.length < 2000) sample += text;
+    }
+    if (!count) return null;
+    const chars = [...sample].slice(0, 2000).filter(char => !/\s/u.test(char));
+    const cjkOther = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+    const isChinese = chars.filter(char => han.test(char)).length / chars.length >= 0.30
+        && chars.filter(char => cjkOther.test(char)).length / chars.length < 0.05;
+    return {isChinese, count};
+}'''
+
+
 JS_RESOLVE_PARAGRAPHS = r'''(args) => {
 ''' + JS_PARAGRAPH_DOM + r'''
     const paragraphs = paragraphCatalog(descriptionRoot(args.translation));
@@ -549,20 +655,38 @@ JS_RESOLVE_PARAGRAPHS = r'''(args) => {
         if (realNumbers.has(number)) return {key: number, score: 2};
         const quote = quoteText(item);
         if (!quote) return null;
-        searchable ||= paragraphs.map(p => ({
+        searchable ||= paragraphs.filter(p => p.number || !realNumbers.size).map(p => ({
             key: p.key,
             elements: p.elements.map(el => {
                 const {text} = textMap(el);
                 return {text, candidates: mode === 'literal' ? [] : sentenceCandidates(text)};
             })
         }));
+        const scoreParagraph = (p, excerpt) => Math.max(0, ...p.elements.flatMap(({text, candidates}) =>
+            matchRanges(text, excerpt, mode, candidates).map(range => range.score)));
         const scored = searchable.map(p => ({
             key: p.key,
-            score: Math.max(0, ...p.elements.flatMap(({text, candidates}) =>
-                matchRanges(text, quote, mode, candidates).map(range => range.score)))
+            score: scoreParagraph(p, quote)
         })).filter(p => p.score > 0).sort((a, b) => b.score - a.score);
         // 全文反查时，两段证据接近就视为无法唯一定段。
         if (scored.length && (!scored[1] || scored[0].score - scored[1].score >= 0.07)) return scored[0];
+
+        // 对反复出现的短引文，用报告中同一段号下的上下文消歧。
+        const context = normalize(item?.context || '');
+        const label = context.match(paragraphPrefix);
+        if (!number || !label || (label[1] || label[2] || label[3]).padStart(4, '0') !== number
+            || realNumbers.size || mode !== 'translation') return null;
+        const evidence = sentences(context.slice(label[0].length))
+            .map(sentence => sentence.text.trim())
+            .filter(sentence => sentence.replace(/[^\p{L}\p{N}]/gu, '').length >= 12 && !sentence.includes('...'));
+        const possible = new Set(scored.filter(p => p.score >= (scored[0]?.score || 0) - 0.07).map(p => p.key));
+        const ranked = searchable.filter(p => !possible.size || possible.has(p.key)).map(p => ({
+            key: p.key,
+            score: Math.max(0, ...evidence.map(sentence => scoreParagraph(p, sentence))),
+        })).sort((a, b) => b.score - a.score);
+        if (ranked[0]?.score >= 0.65 && ranked[0].score - (ranked[1]?.score || 0) >= 0.08) {
+            return ranked[0];
+        }
         return null;
     });
     return {
@@ -616,13 +740,18 @@ JS_BILINGUAL_HIGHLIGHT = r'''(requests) => {
         return maps;
     }
 
-    function alignedSentence(quote, original, translated, hits) {
-        if (hits.length !== 1) return null;
-        const [hit] = hits;
-        if (!hit.sync && !(hit.score === 1 && comparable(quote).chars.length >= 12)) return null;
+    function alignedSentence(original, translated, hit) {
+        if (!hit.sync) return null;
         const index = translated.candidates.findIndex(s => s.start <= hit.start && hit.end <= s.end);
         if (index < 0) return null;
         const target = translated.candidates[index];
+        const [anchor, runnerUp] = original.candidates.map(sentence => ({
+            sentence,
+            score: shared(sentence.features.numbers, target.features.numbers)
+                + 2 * [...target.features.ids].filter(id => /\p{N}/u.test(id)
+                    && sentence.features.ids.has(id)).length,
+        })).sort((a, b) => b.score - a.score);
+        if (anchor?.score > (runnerUp?.score || 0)) return anchor.sentence;
         // 日文和中文即使分句数不同，仍可用共有汉字找到唯一的原文候选。
         if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(original.text)) {
             const targetHan = target.comparable.hanLetters;
@@ -634,6 +763,7 @@ JS_BILINGUAL_HIGHLIGHT = r'''(requests) => {
             }).sort((a, b) => b.score - a.score);
             if (best?.score >= 0.30 && best.score - (next?.score || 0) >= 0.15) return best.sentence;
         }
+        if (original.candidates.length === 1) return original.candidates[0];
         if (original.candidates.length !== translated.candidates.length) return null;
         // 句序一致时，字数扩张和缩写造成的长度差不应影响句序对应。
         return original.candidates[index];
@@ -647,14 +777,14 @@ JS_BILINGUAL_HIGHLIGHT = r'''(requests) => {
         const translated = translations.get(trans);
         const quote = quoteText(item);
         if (!quote) continue;
-        const right = translated ? matchRanges(translated.text, quote, 'translation', translated.candidates) : [];
-        const left = original ? matchRanges(original.text, quote, 'original', original.candidates) : [];
+        const right = translated ? translationRanges(translated, quote) : [];
+        let left = original ? matchRanges(original.text, quote, 'original', original.candidates) : [];
         if (translated) translated.ranges.push(...right);
-        if (original && translated && !left.length) {
-            const aligned = alignedSentence(quote, original, translated, right);
-            if (aligned) {
-                left.push(aligned);
-                synced++;
+        if (original && translated && !left.some(hit => hit.score === 1)) {
+            const aligned = new Set(right.map(hit => alignedSentence(original, translated, hit)).filter(Boolean));
+            if (aligned.size) {
+                synced += [...aligned].filter(s => !left.some(hit => hit.start === s.start && hit.end === s.end)).length;
+                left = [...aligned];
             }
         }
         if (original) original.ranges.push(...left);
@@ -941,7 +1071,6 @@ class ZyHighlighter:
                 page = await context.new_page()
                 try:
                     await self._goto_with_retry(page, entry_url, f'[{pn}] 摘要页')
-                    await page.wait_for_selector('.patent-app__title-context, .patent-title, h1', timeout=10000)
                     await self._read_summary(page, result)
                 except Exception as exc:
                     errors.append(f'摘要页失败: {exc}')
@@ -951,7 +1080,19 @@ class ZyHighlighter:
                     try:
                         desc_url = entry_url.replace('/patent-view/abst', '/patent-view/desc', 1)
                         await self._goto_with_retry(page, desc_url, f'[{pn}] 说明书页')
-                        await page.wait_for_timeout(3000)
+                        try:
+                            state = await page.wait_for_function(JS_DESCRIPTION_STATE, timeout=8000)
+                            description = await state.json_value()
+                        except PlaywrightTimeoutError:
+                            description = await page.evaluate(JS_DESCRIPTION_STATE)
+                            if description is None and not await page.locator(
+                                '.desc-render, .orgin_desc, .original_desc'
+                            ).count():
+                                raise
+                        if not description or not description['count']:
+                            raise ValueError('该专利在智慧芽暂无电子说明书全文')
+                        is_chinese = is_chinese or description['isChinese']
+                        print(f"[{pn}] 说明书正文 {description['count']} 段，采用{'中文单栏' if is_chinese else '双语对照'}")
                         await self._process_description(page, requests, is_chinese, pn, output_dir, result)
                     except Exception as exc:
                         errors.append(f'说明书页失败: {exc}')
@@ -975,11 +1116,20 @@ class ZyHighlighter:
 
     @staticmethod
     async def _read_summary(page, result):
-        try:
-            await page.wait_for_function(JS_SUMMARY_READY, timeout=10000)
-        except PlaywrightTimeoutError:
-            pass
-        result.update(await page.evaluate(JS_READ_SUMMARY))
+        for attempt in range(2):
+            try:
+                ready = await page.wait_for_function(JS_SUMMARY_READY, polling=250, timeout=30000)
+                summary = await ready.json_value()
+            except PlaywrightTimeoutError:
+                summary = await page.evaluate(JS_READ_SUMMARY)
+            if summary.pop('rateLimited', False):
+                result.update(summary)
+                raise ValueError('智慧芽专利详情页访问频次已达上限')
+            if any(summary.values()) or attempt == 1:
+                break
+            print(f"[{result['pn']}] 摘要页未渲染标题和申请人，重新加载一次")
+            await page.reload(wait_until='domcontentloaded', timeout=30000)
+        result.update(summary)
         if not result['title'] or not result['applicant']:
             missing = [label for key, label in [('title', '标题'), ('applicant', '申请人')] if not result[key]]
             raise ValueError(f"摘要页缺少{'、'.join(missing)}")
@@ -1086,7 +1236,9 @@ class ZyHighlighter:
             stats = await page.evaluate(JS_UNIVERSAL_HIGHLIGHT, {'paraGroups': orig_groups})
             print(f"[{pn}] 原文高亮完成: {stats['count']} 处")
             clusters = self._compute_clusters(orig['paragraphs'], orig_groups)
-            result['screenshots_orig'] = await self._capture_and_crop(page, clusters, pn, output_dir)
+            result['screenshots_orig'] = await self._capture_and_crop(
+                page, clusters, pn, output_dir, has_highlights=bool(stats['count'])
+            )
             return
 
         stats = await page.evaluate(JS_BILINGUAL_HIGHLIGHT, [
@@ -1100,7 +1252,8 @@ class ZyHighlighter:
             capture_page = await page.context.new_page()
             try:
                 bilingual_shots = await self._capture_and_crop(
-                    page, clusters, pn, output_dir, '_双语对照', capture_page=capture_page
+                    page, clusters, pn, output_dir, '_双语对照', capture_page=capture_page,
+                    has_highlights=bool(stats['orig'] or stats['trans'])
                 )
             finally:
                 await capture_page.close()
@@ -1116,6 +1269,11 @@ class ZyHighlighter:
             if paragraph['key'] not in target_keys:
                 continue
             start, end = max(0, i - 1), min(len(paragraphs) - 1, i + 1)
+            if paragraph['number']:
+                while start > 0 and i - start < 3 and not paragraphs[start]['number']:
+                    start -= 1
+                while end < len(paragraphs) - 1 and end - i < 3 and not paragraphs[end]['number']:
+                    end += 1
             if intervals and start <= intervals[-1][1] + 2 and end - intervals[-1][0] <= 12:
                 intervals[-1][1] = max(intervals[-1][1], end)
             else:
@@ -1178,7 +1336,8 @@ class ZyHighlighter:
             })
         return clusters
 
-    async def _capture_and_crop(self, page, clusters, pn, output_dir, suffix="_截图", capture_page=None):
+    async def _capture_and_crop(self, page, clusters, pn, output_dir, suffix="_截图", capture_page=None,
+                                has_highlights=False):
         screenshots = []
         used_names = set()
         for cluster in clusters:
@@ -1224,7 +1383,7 @@ class ZyHighlighter:
                 for part_path in part_paths:
                     part_name = os.path.basename(part_path)
                     with Image.open(part_path) as img:
-                        has_yellow = self._verify_yellow_pixels(img)
+                        has_yellow = has_highlights and self._verify_yellow_pixels(img)
                         print(f"[{pn}] 说明书截图成功: {part_name} (尺寸: {img.size}, 黄色高亮: {'PASS' if has_yellow else '未检出/无划线段'})")
                     screenshots.append({
                         'path': part_path, 'filename': part_name, 'start_para': start_no, 'end_para': end_no,
@@ -1340,17 +1499,11 @@ class ZyHighlighter:
 
         return figures
 
-    def _verify_yellow_pixels(self, img):
-        """验证截图中是否存在黄色高亮像素 (#ffeb3b / #ffe28a)。"""
-        img_rgb = img.convert('RGB')
-        w, h = img_rgb.size
-        yellows = 0
-        step = 4
-        for x in range(0, w, step):
-            for y in range(0, h, step):
-                r, g, b = img_rgb.getpixel((x, y))
-                if r > 230 and g > 200 and b < 160 and (r - b) > 60:
-                    yellows += 1
-                    if yellows > 15:
-                        return True
-        return False
+    @staticmethod
+    def _verify_yellow_pixels(img):
+        """在接近 #ffeb3b 的色域内检查实心高亮面积。"""
+        red, green, blue = img.convert('RGB').split()
+        masks = [channel.point([255 if abs(value - target) <= 5 else 0 for value in range(256)])
+                 for channel, target in zip((red, green, blue), (255, 235, 59))]
+        yellow = ImageChops.multiply(ImageChops.multiply(masks[0], masks[1]), masks[2])
+        return yellow.histogram()[255] >= 300
